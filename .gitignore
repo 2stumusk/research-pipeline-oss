@@ -1,0 +1,28 @@
+# Local reports and derivatives. Only synthetic examples belong in Git.
+*.[pP][dD][fF]
+/inputs/
+/outputs/
+/private/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.pem
+*.key
+
+# Python, tests and packaging
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.coverage
+.pytest_cache/
+
+# Editor / OS
+.DS_Store

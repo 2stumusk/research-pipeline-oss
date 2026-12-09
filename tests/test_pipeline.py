@@ -1,0 +1,191 @@
+"""Offline regression tests. All input below is invented, not copied from research."""
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from decimal import Decimal
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+EXAMPLE = ROOT / "examples" / "fictional-report.txt"
+SNAPSHOT = ROOT / "examples" / "expected.md"
+sys.path.insert(0, str(SRC))
+from research_pipeline import analyze_pages, render_markdown
+
+
+UP = "2027年营业收入预测从100亿元上调至120亿元。"
+DOWN = "2027年毛利率预测由30%下调至28%。"
+WRONG_UNITS = "2027年营业收入预测从80亿元上调至90%。"
+WRONG_DIRECTION = "2027年毛利率预测由33%上调至32%。"
+MISSING_BASELINE = "2027年营业收入预测上调至141亿元。"
+
+
+def public_cli(*args, cwd):
+    env = os.environ.copy()
+    paths = [str(SRC)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    env.update(PYTHONPATH=os.pathsep.join(paths), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
+    return subprocess.run(
+        [sys.executable, "-B", "-m", "research_pipeline", *map(str, args)],
+        cwd=cwd, env=env, capture_output=True, timeout=15,
+    )
+
+
+def synthetic_pdf(*sentences):
+    """Build a fresh PDF, without a downloaded document or embedded font."""
+    # Numbering: 1=catalog, 2=page tree, 3=Unicode font; then a page + stream per sentence.
+    kids = " ".join(f"{4 + 2*i} 0 R" for i in range(len(sentences)))
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {len(sentences)} >>".encode(),
+        (b"<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H "
+         b"/DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light "
+         b"/CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> >>] >>"),
+    ]
+    for i, sentence in enumerate(sentences):
+        objects.append((b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+                        b"/Resources << /Font << /F1 3 0 R >> >> /Contents "
+                        + f"{5 + 2*i} 0 R >>".encode()))
+        content = b"BT /F1 10 Tf 25 700 Td <" + sentence.encode("utf-16-be").hex().encode() + b"> Tj ET"
+        objects.append(f"<< /Length {len(content)} >>\nstream\n".encode() + content + b"\nendstream")
+    data = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for num, obj in enumerate(objects, 1):
+        offsets.append(len(data))
+        data.extend(f"{num} 0 obj\n".encode() + obj + b"\nendobj\n")
+    xref, size = len(data), len(objects) + 1
+    data.extend(f"xref\n0 {size}\n0000000000 65535 f \n".encode())
+    for offset in offsets:
+        data.extend(f"{offset:010d} 00000 n \n".encode())
+    data.extend(f"trailer << /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return bytes(data)
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_invented_example_has_two_comparable_revisions_on_original_pages(self):
+        pages = EXAMPLE.read_text(encoding="utf-8").split("\f")
+        self.assertEqual(len(pages), 3)
+        result = analyze_pages(pages)
+        self.assertEqual(result.pages_read, 3)
+        # This count also prevents review candidates being silently promoted.
+        self.assertEqual(len(result.revisions), 2)
+        up, down = result.revisions
+        self.assertEqual((up.page, up.metric, up.quote), (1, "营业收入", UP))
+        self.assertEqual((down.page, down.metric, down.quote), (3, "毛利率", DOWN))
+        self.assertIn("2027", up.period)
+        self.assertEqual(up.period, down.period)
+        self.assertEqual(
+            (up.old, up.new, up.delta, up.unit, up.delta_unit),
+            (Decimal("100"), Decimal("120"), Decimal("20"), "亿元", "亿元"),
+        )
+        self.assertEqual(
+            (down.old, down.new, down.delta, down.unit, down.delta_unit),
+            (Decimal("30"), Decimal("28"), Decimal("-2"), "%", "百分点"),
+        )
+
+    def test_unusable_candidates_retain_original_page_and_explain_why(self):
+        for line in (WRONG_UNITS, WRONG_DIRECTION, MISSING_BASELINE):
+            with self.subTest(line=line):
+                report = analyze_pages(["", line])
+                self.assertFalse(report.revisions)
+                (item,) = [candidate for candidate in report.review if candidate.page == 2]
+                self.assertEqual((item.page, item.quote), (2, line))
+                self.assertTrue(item.reason.strip())
+
+    def test_facts_and_isolated_forecasts_do_not_become_revisions(self):
+        cases = [
+            "2027年营业收入从100亿元上升至120亿元。",  # no forecast claim
+            "2027年营业收入预测为104亿元。",  # no old value
+            "2026年营业收入为94亿元。2027年营业收入预测为104亿元。",
+            "2027年营业收入预测从100亿元上调至2028年的120亿元。",
+            "2027年营业收入预测维持不变，研发投入从100亿元上调至120亿元。",
+            "2027年营业收入预测为100亿元，订单从100亿元上调至120亿元。",
+        ]
+        for line in cases:
+            with self.subTest(line=line):
+                self.assertFalse(analyze_pages([line]).revisions)
+
+    def test_blank_pages_preserve_original_citation_number(self):
+        report = analyze_pages(["", "", UP, ""])
+        self.assertEqual(report.pages_read, 4)
+        self.assertEqual([item.page for item in report.revisions], [3])
+        self.assertIn("p. 3", render_markdown(report))
+
+    def test_new_percent_minus_old_percent_is_a_decimal_point_difference(self):
+        line = "2027年毛利率预测由30.1%下调至29.9%。"
+        (item,) = analyze_pages([line]).revisions
+        self.assertEqual(item.delta, Decimal("-0.2"))
+        self.assertEqual(item.delta_unit, "百分点")
+
+    def test_page_boundary_does_not_join_halves_of_a_revision(self):
+        self.assertFalse(analyze_pages(["2027年营业收入预测从100亿元", "上调至120亿元。"]).revisions)
+
+
+class CommandLineTests(unittest.TestCase):
+    def test_documented_command_stdout_and_file_match_reviewed_example_byte_for_byte(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "result.md"
+            to_stdout = public_cli(EXAMPLE, cwd=tmp)
+            to_file = public_cli(EXAMPLE, "-o", path, cwd=tmp)
+            self.assertEqual(to_stdout.returncode, 0, to_stdout.stderr)
+            self.assertEqual(to_file.returncode, 0, to_file.stderr)
+            self.assertEqual(to_stdout.stdout, SNAPSHOT.read_bytes())
+            self.assertEqual(path.read_bytes(), to_stdout.stdout)
+            self.assertIn("p. 1", to_stdout.stdout.decode("utf-8"))
+            self.assertIn("p. 3", to_stdout.stdout.decode("utf-8"))
+
+    def test_markdown_input_and_crlf_do_not_shift_page_numbers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "test.md"
+            source.write_bytes(("# 虚构样例\r\n\f" + DOWN + "\r\n").encode("utf-8"))
+            proc = public_cli(source, cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("p. 2", proc.stdout.decode("utf-8"))
+            self.assertIn(DOWN, proc.stdout.decode("utf-8"))
+
+    def test_existing_output_and_original_input_are_never_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "fiction.md"
+            source.write_text(UP, encoding="utf-8")
+            destination = Path(tmp) / "saved.md"
+            destination.write_bytes(b"keep this file")
+            for target in (source, destination):
+                with self.subTest(target=target.name):
+                    before = target.read_bytes()
+                    proc = public_cli(source, "-o", target, cwd=tmp)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertTrue(proc.stderr.strip())
+                    self.assertEqual(target.read_bytes(), before)
+
+    def test_optional_pdf_path_or_actionable_missing_dependency_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "newly-invented.pdf"
+            source.write_bytes(synthetic_pdf("此页为虚构总览。", UP))
+            proc = public_cli(source, cwd=tmp)
+            if importlib.util.find_spec("pypdf") is None:
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("pdf", proc.stderr.decode("utf-8").lower())
+            else:
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                output = proc.stdout.decode("utf-8")
+                self.assertIn("p. 2", output)
+                self.assertIn(UP, output)
+
+    def test_invalid_inputs_return_failure_without_creating_an_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name, data in (("missing.txt", None), ("wrong.csv", b"a,b"), ("bad.txt", b"\xff")):
+                with self.subTest(name=name):
+                    source, output = folder / name, folder / (name + ".md")
+                    if data is not None:
+                        source.write_bytes(data)
+                    proc = public_cli(source, "-o", output, cwd=tmp)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertTrue(proc.stderr.strip())
+                    self.assertFalse(output.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

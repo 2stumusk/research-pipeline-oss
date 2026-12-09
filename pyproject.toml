@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "research-pipeline-oss"
+version = "0.1.0"
+description = "An offline, evidence-first screener for explicit forecast revisions in Chinese research text"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+dependencies = []
+
+[project.optional-dependencies]
+pdf = ["pypdf>=4"]
+
+[project.scripts]
+research-pipeline = "research_pipeline.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
