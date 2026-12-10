@@ -107,6 +107,45 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertFalse(analyze_pages([line]).revisions)
 
+    def test_parenthetical_baselines_preserve_values_and_source(self):
+        cases = [
+            ("我们上调2027年归母净利润预测至10亿元（原为8亿元）。",
+             "归母净利润", "8", "10", "2", "亿元", "亿元"),
+            ("2027年毛利率预测下调至28%（原为30%）。",
+             "毛利率", "30", "28", "-2", "%", "百分点"),
+            ("2027年净利率预测调整为10.5%（原预测为10%）。",
+             "净利率", "10", "10.5", "0.5", "%", "百分点"),
+        ]
+        for quote, metric, old, new, delta, unit, delta_unit in cases:
+            with self.subTest(quote=quote):
+                result = analyze_pages(["此页为虚构总览。", quote])
+                self.assertFalse(result.review)
+                (revision,) = result.revisions
+                self.assertEqual((revision.page, revision.period, revision.metric, revision.quote),
+                                 (2, "2027年", metric, quote))
+                self.assertEqual((revision.old, revision.new, revision.delta),
+                                 (Decimal(old), Decimal(new), Decimal(delta)))
+                self.assertEqual((revision.unit, revision.delta_unit), (unit, delta_unit))
+
+    def test_unreliable_parenthetical_baselines_stay_for_review(self):
+        for quote in (
+            "2027年归母净利润预测为10亿元（原为8亿元）。",
+            "我们上调2027年归母净利润至10亿元（原预测为8亿元）。",
+            "2027年归母净利润预测上调至10亿元（原为8）。",
+            "2027年归母净利润预测上调至10亿元（原为8百万元）。",
+            "2027年归母净利润预测下调至10亿元（原为8亿元）。",
+            "2027年归母净利润预测上调至10亿元（原为2028年的8亿元）。",
+            "2027年归母净利润预测上调研发预算至10亿元（原为8亿元）。",
+            "由8亿元上调2027年归母净利润预测至10亿元（原为6亿元）。",
+            "建议将2027年归母净利润预测上调至10亿元（原为8亿元）。",
+        ):
+            with self.subTest(quote=quote):
+                result = analyze_pages([quote])
+                self.assertFalse(result.revisions)
+                (candidate,) = result.review
+                self.assertEqual((candidate.page, candidate.quote), (1, quote))
+                self.assertTrue(candidate.reason)
+
     def test_unconfirmed_revision_contexts_preserve_original_evidence(self):
         sample = ROOT / "examples" / "revision-context.txt"
         confirmed, *unconfirmed = sample.read_text(encoding="utf-8").splitlines()

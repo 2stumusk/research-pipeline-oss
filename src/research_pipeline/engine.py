@@ -90,6 +90,10 @@ _PAIR = re.compile(
     rf"(?:从|由)\s*(?P<old>{_NUMBER})\s*(?P<ou>{_UNIT})\s*"
     rf"(?P<verb>{_VERB})\s*(?:至|到|为)\s*(?P<new>{_NUMBER})\s*(?P<nu>{_UNIT})"
 )
+_PARENTHETICAL_PAIR = re.compile(
+    rf"(?:至|到|为)\s*(?P<new>{_NUMBER})\s*(?P<nu>{_UNIT})\s*"
+    rf"\(\s*原(?:预测)?为\s*(?P<old>{_NUMBER})\s*(?P<ou>{_UNIT})\s*\)"
+)
 # Final punctuation is part of the quote. Never join text across a page or line.
 _SENTENCE = re.compile(r"[^。！？!?；;\r\n]+[。！？!?；;]?")
 
@@ -120,21 +124,37 @@ def _check(page: int, quote: str) -> Revision | ReviewItem | None:
     metric, family = _METRICS[key.upper() if key.upper() == "EPS" else key]
 
     pairs = list(_PAIR.finditer(s))
-    if len(pairs) != 1:
+    parenthetical_pairs = list(_PARENTHETICAL_PAIR.finditer(s))
+    if len(pairs) + len(parenthetical_pairs) != 1:
         return hold("未找到唯一且完整的“从旧值和单位调整至新值和单位”。")
-    m = pairs[0]
+    m = (pairs or parenthetical_pairs)[0]
     period = periods[0]
-    # A number pair must actually belong to this metric, not to an order,
-    # cost, or other unrecognised metric elsewhere in the same sentence.
-    # Remove the three anchors and accept only a small set of connectors.
-    anchors = [period, metrics[0], *_FORECAST.finditer(s)]
     prefix = s[:m.start()]
+    forecast_context = prefix if parenthetical_pairs else s
+    forecasts = list(_FORECAST.finditer(forecast_context))
+    if not forecasts:
+        return hold("未明确说明是预测或指引，不能当作预测修订。")
+
+    # Remove the anchors to verify that the pair belongs to this metric.
+    anchors = [period, metrics[0], *forecasts]
+    if parenthetical_pairs:
+        verbs = list(re.finditer(_VERB, prefix))
+        if len(verbs) != 1:
+            return hold("括号注明了旧值，但未找到唯一明确的修订动作。")
+        (action,) = verbs
+        anchors.append(action)
+        verb = action.group()
+        # Check the whole prefix for an extra baseline before the action.
+        bridge_start = 0
+    else:
+        verb = m["verb"]
+        bridge_start = min(a.start() for a in anchors)
     if any(a.end() > m.start() for a in anchors) or re.search(r"[,，:：]", prefix):
         return hold("指标、期间与数值分属不同分句，不能可靠配对。")
     residual = list(prefix)
     for a in anchors:
         residual[a.start():a.end()] = " " * (a.end() - a.start())
-    bridge = "".join(residual[min(a.start() for a in anchors):])
+    bridge = "".join(residual[bridge_start:])
     if not re.fullmatch(r"(?:\s|的|将|已|我们|本公司|公司|对)*", bridge):
         return hold("指标与数值之间含其他内容，不能可靠配对。")
     context = prefix[:period.start()] + prefix[period.end():]
@@ -150,7 +170,7 @@ def _check(page: int, quote: str) -> Revision | ReviewItem | None:
     old, new = (Decimal(m[name].replace(",", "")) for name in ("old", "new"))
     if new == old:
         return hold("新旧值相同，不构成数值修订。")
-    if (m["verb"] in _UP and new <= old) or (m["verb"] in _DOWN and new >= old):
+    if (verb in _UP and new <= old) or (verb in _DOWN and new >= old):
         return hold("修订方向与原文数值矛盾。")
     with localcontext() as ctx:
         ctx.prec = 100  # input precision is bounded above
