@@ -1,4 +1,6 @@
 """Offline regression tests. All input below is invented, not copied from research."""
+import codecs
+import csv
 import importlib.util
 import os
 import subprocess
@@ -7,6 +9,7 @@ import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -14,6 +17,7 @@ EXAMPLE = ROOT / "examples" / "fictional-report.txt"
 SNAPSHOT = ROOT / "examples" / "expected.md"
 sys.path.insert(0, str(SRC))
 from research_pipeline import analyze_pages, render_markdown
+from research_pipeline.cli import _write_batch
 
 
 UP = "2027年营业收入预测从100亿元上调至120亿元。"
@@ -31,6 +35,11 @@ def public_cli(*args, cwd):
         [sys.executable, "-B", "-m", "research_pipeline", *map(str, args)],
         cwd=cwd, env=env, capture_output=True, timeout=15,
     )
+
+
+def read_summary(path):
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        return list(csv.DictReader(stream))
 
 
 def synthetic_pdf(*pages):
@@ -315,6 +324,119 @@ class CommandLineTests(unittest.TestCase):
                     self.assertEqual(proc.returncode, 2, proc.stderr)
                     self.assertTrue(proc.stderr.strip())
                     self.assertFalse(output.exists())
+
+
+class BatchTests(unittest.TestCase):
+    def test_batch_accepts_files_and_directories_and_keeps_source_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            first, second = folder / "甲", folder / "乙"
+            first.mkdir()
+            second.mkdir()
+            (first / "nested").mkdir()
+            name = "同名,研报.TXT"
+            (first / name).write_text(UP, encoding="utf-8")
+            other = second / name
+            other.write_text(f"{DOWN}\f建议将{UP}", encoding="utf-8")
+            (first / "概览.md").write_text("此页为虚构总览。", encoding="utf-8")
+            (first / "跳过.csv").write_text(UP, encoding="utf-8")
+            (first / "nested/report.txt").write_text(UP, encoding="utf-8")
+            output = folder / "summary.csv"
+
+            proc = public_cli("--csv", first, first / name, other, "-o", output, cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(output.read_bytes().startswith(codecs.BOM_UTF8))
+            rows = read_summary(output)
+            self.assertEqual(len(rows), 4)
+            self.assertEqual({row["来源文件"] for row in rows},
+                             {f"甲/{name}", f"乙/{name}", "甲/概览.md"})
+            up = next(row for row in rows if row["原句"] == UP)
+            self.assertEqual((up["来源文件"], up["页码"], up["状态"]), (f"甲/{name}", "1", "明确修订"))
+            self.assertEqual((up["预测期间"], up["指标"], up["旧值"], up["新值"], up["差额"], up["单位"]),
+                             ("2027年", "营业收入", "100", "120", "20", "亿元"))
+            down = next(row for row in rows if row["原句"] == DOWN)
+            self.assertEqual((down["差额"], down["单位"], down["差额单位"]), ("-2", "%", "百分点"))
+            review = next(row for row in rows if row["状态"] == "待复核")
+            self.assertEqual((review["来源文件"], review["页码"], review["旧值"], review["原句"]),
+                             (f"乙/{name}", "2", "", "建议将" + UP))
+            self.assertIn("建议", review["复核原因"])
+            self.assertEqual(next(row for row in rows if row["来源文件"] == "甲/概览.md")["状态"], "无命中")
+
+    def test_batch_keeps_successful_rows_when_a_file_cannot_be_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            good, bad, pdf, output = (folder / name for name in ("good.txt", "bad.txt", "bad.PDF", "summary.csv"))
+            good.write_text(UP, encoding="utf-8")
+            bad.write_bytes(b"\xff")
+            pdf.write_bytes(b"not a PDF")
+
+            proc = public_cli("--csv", folder, "-o", output, cwd=tmp)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("2 份文件读取失败", proc.stderr.decode("utf-8"))
+            rows = {row["来源文件"]: row for row in read_summary(output)}
+            self.assertEqual(rows["good.txt"]["状态"], "明确修订")
+            self.assertEqual(rows["bad.txt"]["状态"], "读取失败")
+            self.assertIn("UTF-8", rows["bad.txt"]["复核原因"])
+            self.assertEqual(rows["bad.PDF"]["状态"], "读取失败")
+            self.assertIn("PDF", rows["bad.PDF"]["复核原因"])
+
+    @unittest.skipUnless(importlib.util.find_spec("pypdf"), "requires the PDF extra")
+    def test_batch_reuses_pdf_wrap_recovery_and_preserves_multiline_csv_cells(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            text_source, pdf_source, output = (folder / name for name in ("note.txt", "report.PDF", "summary.csv"))
+            text_source.write_text(DOWN, encoding="utf-8")
+            lines = ("2027年营业收入预测从100亿元", "上调至120亿元。")
+            pdf_source.write_bytes(synthetic_pdf("此页为虚构总览。", [(25, 700, lines[0]), (25, 686, lines[1])]))
+
+            proc = public_cli("--csv", text_source, pdf_source, "-o", output, cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rows = {row["来源文件"]: row for row in read_summary(output)}
+            pdf_row = rows["report.PDF"]
+            self.assertEqual((pdf_row["状态"], pdf_row["页码"], pdf_row["原句"], pdf_row["差额"]),
+                             ("明确修订", "2", "\n".join(lines), "20"))
+            self.assertEqual(rows["note.txt"]["页码"], "1")
+
+    def test_batch_exports_source_text_as_literal_in_a_spreadsheet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source, output = folder / "=样例.txt", folder / "summary.csv"
+            source.write_text("＝" + DOWN, encoding="utf-8")
+            proc = public_cli("--csv", source, "-o", output, cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            (row,) = read_summary(output)
+            self.assertEqual((row["来源文件"], row["原句"], row["差额"]), ("'=样例.txt", "'＝" + DOWN, "-2"))
+
+    def test_batch_rejects_empty_discovery_and_does_not_overwrite_existing_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            output = folder / "summary.csv"
+            empty = public_cli("--csv", folder, "-o", output, cwd=tmp)
+            self.assertEqual(empty.returncode, 2, empty.stderr)
+            self.assertIn("未找到", empty.stderr.decode("utf-8"))
+            self.assertFalse(output.exists())
+            source = folder / "report.txt"
+            source.write_text(UP, encoding="utf-8")
+            output.write_bytes(b"original contents")
+            existing = public_cli("--csv", source, "-o", output, cwd=tmp)
+            self.assertEqual(existing.returncode, 2, existing.stderr)
+            self.assertEqual(output.read_bytes(), b"original contents")
+            self.assertEqual(source.read_text(encoding="utf-8"), UP)
+
+    def test_batch_removes_an_incomplete_output_on_write_failure(self):
+        def failing_copy(source, target):
+            target.write(source.read(5))
+            raise OSError("模拟写入失败")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source, output = folder / "report.txt", folder / "summary.csv"
+            source.write_text(UP, encoding="utf-8")
+            with patch("research_pipeline.cli.copyfileobj", side_effect=failing_copy):
+                with self.assertRaisesRegex(OSError, "模拟写入失败"):
+                    _write_batch([source], output)
+            self.assertFalse(output.exists())
+            self.assertEqual(source.read_text(encoding="utf-8"), UP)
 
 
 if __name__ == "__main__":

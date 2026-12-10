@@ -1,21 +1,27 @@
-"""Local file input and UTF-8 Markdown output; no network or model clients."""
+"""Local file input and Markdown or CSV output."""
 
 from __future__ import annotations
 
 import argparse
+from os.path import commonpath
 from pathlib import Path
 import re
+from shutil import copyfileobj
 import sys
-from collections.abc import Callable, Sequence
+from tempfile import TemporaryFile
+from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, TypeVar
 
-from .engine import _analyze_blocks, analyze_pages, render_markdown
+from .csv_output import write_csv
+from .engine import Analysis, _analyze_blocks, analyze_pages, render_markdown
 
 if TYPE_CHECKING:
     from pypdf import PageObject
 
 
 _PageContent = TypeVar("_PageContent")
+_TEXT_SUFFIXES = {".txt", ".md"}
+_INPUT_SUFFIXES = _TEXT_SUFFIXES | {".pdf"}
 # Layout mode uses spaces to represent the horizontal gutter between text runs.
 _COLUMN_GAP = re.compile(r" {3,}")
 _LIST_START = re.compile(
@@ -98,7 +104,7 @@ def read_pages(path: Path) -> list[str]:
     if not path.is_file():
         raise InputError("输入必须是现有的普通文件。")
     extension = path.suffix.casefold()
-    if extension in {".txt", ".md"}:
+    if extension in _TEXT_SUFFIXES:
         try:
             return path.read_text(encoding="utf-8-sig").split("\f")
         except UnicodeDecodeError as exc:
@@ -108,18 +114,85 @@ def read_pages(path: Path) -> list[str]:
     raise InputError("不支持此文件类型；请提供 UTF-8 .txt/.md 或带文字层的 .pdf。")
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="离线筛查明确的研报预测修订，并生成 Markdown。")
-    parser.add_argument("input", metavar="INPUT", type=Path, help="输入的 .txt、.md 或 .pdf")
-    parser.add_argument("-o", "--output", metavar="OUTPUT.md", type=Path,
-                        help="创建新的 UTF-8 Markdown 文件（默认标准输出；不覆盖已有路径）")
-    args = parser.parse_args(argv)
-    try:
-        if args.input.suffix.casefold() == ".pdf":
-            analysis = _analyze_blocks(_pdf_pages(args.input, _pdf_blocks))
+def _analyze_input(path: Path) -> Analysis:
+    if path.suffix.casefold() == ".pdf":
+        return _analyze_blocks(_pdf_pages(path, _pdf_blocks))
+    return analyze_pages(read_pages(path))
+
+
+def _batch_reports(inputs: Sequence[Path]) -> Iterator[tuple[str, Analysis | str]]:
+    sources: dict[Path, Path] = {}
+    for requested in inputs:
+        if requested.is_dir():
+            files = [child for child in requested.iterdir()
+                     if child.suffix.casefold() in _INPUT_SUFFIXES and child.is_file()]
         else:
-            analysis = analyze_pages(read_pages(args.input))
-        report = render_markdown(analysis)
+            files = [requested]
+        for file in files:
+            path = file.absolute()
+            try:
+                resolved = path.resolve()
+            except (OSError, RuntimeError):
+                resolved = path
+            # Deduplicate aliases without changing the name used for detection or citation.
+            sources.setdefault(resolved, path)
+    if not sources:
+        raise InputError("批量输入中未找到 .txt、.md 或 .pdf 文件。")
+
+    try:
+        root = Path(commonpath([path.parent for path in sources.values()]))
+    except ValueError:
+        root = None  # Paths on different Windows drives have no common parent.
+    for path in sorted(sources.values()):
+        source = (path.relative_to(root) if root is not None else path).as_posix()
+        outcome: Analysis | str
+        try:
+            outcome = _analyze_input(path)
+        except (InputError, UnicodeError) as exc:
+            outcome = str(exc)
+        except OSError as exc:
+            outcome = exc.strerror or "无法读取输入文件。"
+        yield source, outcome
+
+
+def _write_batch(inputs: Sequence[Path], destination: Path) -> int:
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError
+    # Stage the complete CSV before creating the user-selected output file.
+    with TemporaryFile(mode="w+", encoding="utf-8-sig", newline="") as staged:
+        failures = write_csv(staged, _batch_reports(inputs))
+        staged.seek(0)
+        output = destination.open("x", encoding="utf-8-sig", newline="")
+        try:
+            with output:
+                copyfileobj(staged, output)
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
+    return failures
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="离线筛查研报预测修订，生成单份 Markdown 或批量 CSV。")
+    parser.add_argument("inputs", metavar="INPUT", type=Path, nargs="+",
+                        help=".txt、.md 或 .pdf 文件；批量模式也接受目录")
+    parser.add_argument("--csv", action="store_true", help="批量处理文件，使用 -o 指定新的 CSV 文件")
+    parser.add_argument("-o", "--output", metavar="OUTPUT", type=Path,
+                        help="创建新的 Markdown 或 CSV 文件，不覆盖已有路径")
+    args = parser.parse_intermixed_args(argv)
+    if args.csv:
+        if args.output is None or str(args.output) == "-":
+            parser.error("批量 CSV 需要使用 -o 指定新的输出文件。")
+    elif len(args.inputs) != 1:
+        parser.error("处理多个输入请使用 --csv，并用 -o 指定输出文件。")
+    try:
+        if args.csv:
+            failures = _write_batch(args.inputs, args.output)
+            if failures:
+                print(f"CSV 已生成，其中 {failures} 份文件读取失败，原因见表内。", file=sys.stderr)
+                return 2
+            return 0
+        report = render_markdown(_analyze_input(args.inputs[0]))
         if args.output is None or str(args.output) == "-":
             sys.stdout.write(report)
         else:

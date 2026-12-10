@@ -1,6 +1,6 @@
 # Research Pipeline OSS · 研报预测修订摘录
 
-一篇研报说“上调了预测”，具体上调了什么、从多少调到多少、原文在哪一页？这个本地命令行工具从中文文本中摘出写明旧值和新值的预测修订，生成一份带页码和原句的 Markdown。它记录的是**作者改了什么预测**，不是已经实现的业绩。
+一篇研报说“上调了预测”，具体上调了什么、从多少调到多少、原文在哪一页？这个本地命令行工具从中文研报中摘出写明旧值和新值的预测修订。单份研报可生成带页码和原句的 Markdown，多份研报可汇总成一份 CSV。它记录的是**作者改了什么预测**，不是已经实现的业绩。
 
 [看三页虚构原文](examples/fictional-report.txt) · [看生成结果](examples/expected.md)
 
@@ -43,7 +43,7 @@ PYTHONPATH=src python3 -m research_pipeline examples/revision-context.txt
 ## 用自己的材料
 
 - **文本**：支持 UTF-8 的 `.txt` 和 `.md`。分隔两页请用实际换页字符（form feed，U+000C），不是字面上的 `\f`。没有换页字符的文本按一页处理，不能据此还原原 PDF 页码。
-- **输出**：不加 `-o` 就不会写入文件。若要保存，在命令末尾加 `-o outputs/demo.md`；请先创建目录并选一个新文件名，工具不会覆盖已有文件。
+- **单份输出**默认打印 Markdown。若要保存，在命令末尾加 `-o outputs/demo.md`，并提前创建目录。工具只创建新文件。
 - **PDF（可选）**：要处理带文本层的 PDF，可在单独的虚拟环境中安装 PDF 扩展。包安装可能需要联网；分析仍在本机进行。下面假设你已经把有权使用的材料存为 `inputs/report.pdf`。
 
 ```sh
@@ -57,6 +57,22 @@ research-pipeline inputs/report.pdf -o outputs/report.md
 本工具不做 OCR，不支持加密 PDF；遇到扫描页、复杂表格或双栏错序，请回看原页。页码从文件的第一页数起，不一定等于印刷页码。
 
 带文字层的单栏 PDF 中，同一页左缘对齐的相邻正文行可恢复为一句。例如上一行以“从100亿元”结束、下一行以“上调至120亿元。”开头，引文会保留原来的分行和页码。换页、空行、缩进变化、列表项和句末标点保留为边界。出现明显栏间空白时，按行和栏分别筛查。
+
+### 批量汇总成 CSV
+
+在仓库根目录运行以下命令，可将两个虚构示例汇总成一份 CSV。用已安装的命令处理自己的研报时，可以将多个文件、目录或两者混在同一次调用里。
+
+```sh
+mkdir -p outputs
+PYTHONPATH=src python3 -m research_pipeline --csv examples/fictional-report.txt examples/revision-context.txt -o outputs/summary.csv
+research-pipeline --csv inputs/ -o outputs/reports.csv
+```
+
+目录只扫描当前层的 `.txt`、`.md` 和 `.pdf`，重复指定同一文件时只处理一次。`-o` 需要指定尚不存在的输出文件。PDF 仍需安装上文的 PDF 扩展。
+
+CSV 使用带 BOM 的 UTF-8。每条修订或待复核记录都带来源文件、页码、状态和原句。明确修订另有预测期间、指标、旧值、新值、差额和单位。待复核记录带原因。来源通常是相对于本批文件共同父目录的路径。可能被表格软件当作公式的来源和引文会加一个前置单引号。
+
+无符合条件条目的文件标为「无命中」。读不了的文件标为「读取失败」并写明原因，其他文件的结果仍会保留在同一份 CSV 中。整批处理成功时退出码为 `0`，有读取失败时为 `2`。
 
 ## 抽取的边界
 
@@ -78,4 +94,4 @@ python3 -m unittest discover -s tests -v
 
 ### English overview
 
-An offline Python CLI for extracting explicitly stated forecast revisions from Chinese research text. It produces Markdown with source sentences and page references for human review. Start with the [synthetic report](examples/fictional-report.txt) and compare the [expected output](examples/expected.md). Text mode has no third-party dependencies; PDF text extraction is optional. No OCR, market data, or investment recommendations.
+An offline Python CLI for extracting explicitly stated forecast revisions from Chinese research text. It produces a Markdown report for one input or a combined CSV for a batch, with source sentences and page references for human review. Start with the [synthetic report](examples/fictional-report.txt) and compare the [expected output](examples/expected.md). Text mode has no third-party dependencies; PDF text extraction is optional. No OCR, market data, or investment recommendations.
