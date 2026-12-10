@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from itertools import groupby
 from os.path import commonpath
 from pathlib import Path
 import re
@@ -73,30 +74,72 @@ def _pdf_blocks(page: PageObject) -> list[str]:
     except Exception:
         # A page readable in plain mode may have unsupported layout operations.
         return plain_lines
-    if layout.split() != plain.split():
-        # Keep the original extraction if layout mode drops or reorders text.
-        return plain_lines
+    rows = [_pdf_row(line) for line in layout.splitlines()]
+    has_columns = any(len(row) > 1 for row in rows)
+    layout_words, plain_words = layout.split(), plain.split()
+    if layout_words != plain_words:
+        if not has_columns:
+            return plain_lines
+        # Plain extraction can emit entire columns in sequence, sometimes
+        # without whitespace at a column boundary. Check both reading orders
+        # before trusting the layout's positions.
+        plain_text = "".join(plain_words)
+        if plain_text != "".join(layout_words) and plain_text != _pdf_column_text(rows):
+            return plain_lines
+    return _join_pdf_rows(rows, has_columns=has_columns)
 
-    layout_lines = layout.splitlines()
-    if any(_COLUMN_GAP.search(line.strip()) for line in layout_lines):
-        # Keep both sides of a wide horizontal gap separate, as well as all rows
-        # on this page. A plain extraction can collapse a gutter to one space.
-        return [cell for line in layout_lines for cell in _COLUMN_GAP.split(line.strip())]
 
+def _pdf_row(line: str) -> list[tuple[int, str]]:
+    text = line.strip()
+    if not text:
+        return []
+    indent = len(line) - len(line.lstrip())
+    cells = []
+    start = 0
+    for gap in _COLUMN_GAP.finditer(text):
+        cells.append((indent + start, text[start:gap.start()]))
+        start = gap.end()
+    cells.append((indent + start, text[start:]))
+    return cells
+
+
+def _right_column_start(row: list[tuple[int, str]]) -> int | None:
+    return row[1][0] if len(row) == 2 else None
+
+
+def _pdf_column_text(rows: list[list[tuple[int, str]]]) -> str:
+    words: list[str] = []
+    for right_start, group in groupby(rows, key=_right_column_start):
+        # Transpose each run of two-column rows into left then right content.
+        ordered = group if right_start is None else zip(*group)
+        words.extend(word for cells in ordered for _, text in cells for word in text.split())
+    return "".join(words)
+
+
+def _join_pdf_rows(rows: list[list[tuple[int, str]]], *, has_columns: bool) -> list[str]:
     blocks: list[list[str]] = []
-    previous_indent = None
-    for line in layout_lines:
-        text = line.strip()
-        if not text:
-            previous_indent = None
-            continue
-        indent = len(line) - len(line.lstrip())
-        if (indent == previous_indent and not blocks[-1][-1].endswith(_LINE_END)
-                and not _LIST_START.match(text)):
-            blocks[-1].append(text)
-        else:
-            blocks.append([text])
-        previous_indent = indent
+    previous: list[tuple[int, list[str]]] = []
+    previous_right_start = None
+    for row in rows:
+        # On a columnar page, pair cells only across adjacent rows with the same
+        # right-column start. Headings, empty lines and irregular rows break a run.
+        right_start = _right_column_start(row)
+        if has_columns and (right_start is None or right_start != previous_right_start):
+            previous = []
+        current = []
+        for column, (indent, text) in enumerate(row):
+            if column < len(previous):
+                previous_indent, block = previous[column]
+                if (indent == previous_indent and not block[-1].endswith(_LINE_END)
+                        and not _LIST_START.match(text)):
+                    block.append(text)
+                    current.append((indent, block))
+                    continue
+            block = [text]
+            blocks.append(block)
+            current.append((indent, block))
+        previous = current
+        previous_right_start = right_start
     return ["\n".join(block) for block in blocks]
 
 

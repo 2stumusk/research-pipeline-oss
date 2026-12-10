@@ -263,6 +263,55 @@ class CommandLineTests(unittest.TestCase):
             self.assertIn("页数：3；明确修订：2；待复核：0。", report)
 
     @unittest.skipUnless(importlib.util.find_spec("pypdf"), "requires the PDF extra")
+    def test_pdf_recovers_wraps_in_both_columns_with_original_quotes(self):
+        left = ("2027年营业收入预测从100亿元", "上调至120亿元。")
+        right = ("2027年毛利率预测由30%", "下调至28%。")
+        column_rows = [
+            [(25, 700 - 14 * i, line) for i, line in enumerate(left)],
+            [(315, 700 - 14 * i, line) for i, line in enumerate(right)],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder / "double-column.pdf"
+            output = folder / "summary.csv"
+            # A PDF can store all left-column text before all right-column text.
+            source.write_bytes(synthetic_pdf("此页为虚构总览。", column_rows[0] + column_rows[1]))
+            proc = public_cli("--csv", source, "-o", output, cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rows = read_summary(output)
+            self.assertEqual(
+                [(row["状态"], row["页码"], row["指标"], row["差额"], row["原句"]) for row in rows],
+                [
+                    ("明确修订", "2", "营业收入", "20", "\n".join(left)),
+                    ("明确修订", "2", "毛利率", "-2", "\n".join(right)),
+                ],
+            )
+            proc = public_cli(source, cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = proc.stdout.decode("utf-8")
+            self.assertIn("页数：2；明确修订：2；待复核：0。", report)
+            self.assertIn("\n".join(left), report)
+            self.assertIn("\n".join(right), report)
+
+    @unittest.skipUnless(importlib.util.find_spec("pypdf"), "requires the PDF extra")
+    def test_pdf_does_not_join_across_columns_in_a_two_column_run(self):
+        start, end = "2027年营业收入预测从100亿元", "上调至120亿元。"
+        note = "此处为虚构背景。"
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "column-boundaries.pdf"
+            source.write_bytes(synthetic_pdf(
+                [(25, 700, start), (315, 700, end), (25, 686, note), (315, 686, note)],
+                [(25, 700, start), (315, 700, note), (25, 686, note), (315, 686, end)],
+            ))
+            proc = public_cli(source, cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = proc.stdout.decode("utf-8")
+            self.assertIn("页数：2；明确修订：0；", report)
+            self.assertIn(start, report)
+            self.assertIn(end, report)
+            self.assertNotIn(f"{start}\n{end}", report)
+
+    @unittest.skipUnless(importlib.util.find_spec("pypdf"), "requires the PDF extra")
     def test_pdf_wrapped_quotes_keep_uncertain_context_and_do_not_merge_digits(self):
         cases = (
             ("建", "议将2027年营业收入预测从100亿元上调至120亿元。"),
