@@ -107,6 +107,23 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertFalse(analyze_pages([line]).revisions)
 
+    def test_unconfirmed_revision_contexts_preserve_original_evidence(self):
+        sample = ROOT / "examples" / "revision-context.txt"
+        confirmed, *unconfirmed = sample.read_text(encoding="utf-8").splitlines()
+        first_page = "此页为虚构总览。"
+
+        (revision,) = analyze_pages([first_page, confirmed]).revisions
+        self.assertEqual((revision.page, revision.quote), (2, confirmed))
+        self.assertEqual((revision.old, revision.new), (Decimal("8"), Decimal("10")))
+
+        for quote in unconfirmed:
+            with self.subTest(quote=quote):
+                result = analyze_pages([first_page, quote])
+                self.assertFalse(result.revisions)
+                (candidate,) = result.review
+                self.assertEqual((candidate.page, candidate.quote), (2, quote))
+                self.assertIn("需核实是否已作出修订", candidate.reason)
+
     def test_blank_pages_preserve_original_citation_number(self):
         report = analyze_pages(["", "", UP, ""])
         self.assertEqual(report.pages_read, 4)
