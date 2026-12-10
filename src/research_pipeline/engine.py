@@ -94,12 +94,17 @@ _PARENTHETICAL_PAIR = re.compile(
     rf"(?:至|到|为)\s*(?P<new>{_NUMBER})\s*(?P<nu>{_UNIT})\s*"
     rf"\(\s*原(?:预测)?为\s*(?P<old>{_NUMBER})\s*(?P<ou>{_UNIT})\s*\)"
 )
-# Final punctuation is part of the quote. Never join text across a page or line.
-_SENTENCE = re.compile(r"[^。！？!?；;\r\n]+[。！？!?；;]?")
+# Final punctuation is part of the quote. Each block is bounded by its input layout.
+_SENTENCE = re.compile(r"[^。！？!?；;]+[。！？!?；;]?")
+_CJK = r"[\u3400-\u9fff]"
+_CJK_WRAP = re.compile(rf"(?<={_CJK})\n|\n(?={_CJK})")
 
 
 def _check(page: int, quote: str) -> Revision | ReviewItem | None:
     s = unicodedata.normalize("NFKC", quote)
+    # Keep the evidence as extracted. A soft wrap next to Chinese text can fall
+    # inside a word, but a wrap between digits must not create a new number.
+    s = _CJK_WRAP.sub("", s).replace("\n", " ")
     if not (_FORECAST.search(s) or _REVISION.search(s)):
         return None
 
@@ -184,18 +189,27 @@ def analyze_pages(pages: Iterable[str]) -> Analysis:
     """Screen each page independently. Monetary deltas are absolute, not growth rates."""
     if isinstance(pages, str):
         raise TypeError("analyze_pages expects an iterable of page strings, not one string")
+
+    def text_blocks() -> Iterable[list[str]]:
+        for text in pages:
+            if not isinstance(text, str):
+                raise TypeError("every page must be text")
+            yield re.split(r"[\r\n]+", text)
+
+    return _analyze_blocks(text_blocks())
+
+
+def _analyze_blocks(pages: Iterable[list[str]]) -> Analysis:
     revisions: list[Revision] = []
     review: list[ReviewItem] = []
     count = 0
-    for count, text in enumerate(pages, start=1):
-        if not isinstance(text, str):
-            raise TypeError("every page must be text")
-        if not text.strip():
+    for count, blocks in enumerate(pages, start=1):
+        if not any(block.strip() for block in blocks):
             review.append(ReviewItem(count, "", "本页没有可提取的文字；未进行 OCR。"))
             continue
-        for match in _SENTENCE.finditer(text):
-            quote = match.group().strip()
-            if quote:
+        for block in blocks:
+            for match in _SENTENCE.finditer(block):
+                quote = match.group().strip()
                 row = _check(count, quote)
                 if isinstance(row, Revision):
                     revisions.append(row)

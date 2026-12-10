@@ -33,22 +33,26 @@ def public_cli(*args, cwd):
     )
 
 
-def synthetic_pdf(*sentences):
+def synthetic_pdf(*pages):
     """Build a fresh PDF, without a downloaded document or embedded font."""
-    # Numbering: 1=catalog, 2=page tree, 3=Unicode font; then a page + stream per sentence.
-    kids = " ".join(f"{4 + 2*i} 0 R" for i in range(len(sentences)))
+    # Numbering: 1=catalog, 2=page tree, 3=Unicode font; then a page + stream per page.
+    kids = " ".join(f"{4 + 2*i} 0 R" for i in range(len(pages)))
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
-        f"<< /Type /Pages /Kids [{kids}] /Count {len(sentences)} >>".encode(),
+        f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode(),
         (b"<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H "
          b"/DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light "
          b"/CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> >>] >>"),
     ]
-    for i, sentence in enumerate(sentences):
+    for i, page in enumerate(pages):
         objects.append((b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
                         b"/Resources << /Font << /F1 3 0 R >> >> /Contents "
                         + f"{5 + 2*i} 0 R >>".encode()))
-        content = b"BT /F1 10 Tf 25 700 Td <" + sentence.encode("utf-16-be").hex().encode() + b"> Tj ET"
+        lines = [(25, 700, page)] if isinstance(page, str) else page
+        content = b"\n".join(
+            f"BT /F1 10 Tf {x} {y} Td <{line.encode('utf-16-be').hex()}> Tj ET".encode()
+            for x, y, line in lines
+        )
         objects.append(f"<< /Length {len(content)} >>\nstream\n".encode() + content + b"\nendstream")
     data = bytearray(b"%PDF-1.4\n")
     offsets = []
@@ -228,6 +232,76 @@ class CommandLineTests(unittest.TestCase):
                 output = proc.stdout.decode("utf-8")
                 self.assertIn("p. 2", output)
                 self.assertIn(UP, output)
+
+    @unittest.skipUnless(importlib.util.find_spec("pypdf"), "requires the PDF extra")
+    def test_pdf_recovers_same_column_wraps_and_quotes_original_lines(self):
+        up_lines = ("2027年营业收入预测从100亿元", "上调至120亿元。")
+        down_lines = ("我们下调2027年归母净", "利润预测至8亿元（原为", "10亿元）。")
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "wrapped.pdf"
+            source.write_bytes(synthetic_pdf(
+                "此页为虚构总览。",
+                [(25, 700 - 14 * i, line) for i, line in enumerate(up_lines)],
+                [(25, 700 - 14 * i, line) for i, line in enumerate(down_lines)],
+            ))
+            proc = public_cli(source, cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = proc.stdout.decode("utf-8")
+            self.assertIn("p. 2 · 2027年 · 营业收入**：100亿元 → 120亿元（+20亿元）", report)
+            self.assertIn("p. 3 · 2027年 · 归母净利润**：10亿元 → 8亿元（-2亿元）", report)
+            self.assertIn("\n".join(up_lines), report)
+            self.assertIn("\n".join(down_lines), report)
+            self.assertIn("页数：3；明确修订：2；待复核：0。", report)
+
+    @unittest.skipUnless(importlib.util.find_spec("pypdf"), "requires the PDF extra")
+    def test_pdf_wrapped_quotes_keep_uncertain_context_and_do_not_merge_digits(self):
+        cases = (
+            ("建", "议将2027年营业收入预测从100亿元上调至120亿元。"),
+            ("2027年营业收入预测从100亿元上调至120亿元", "（假设情景）。"),
+            ("2027年营业收入预测从10亿元上调至1", "20亿元。"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "wrapped-review.pdf"
+            source.write_bytes(synthetic_pdf(*(
+                [(25, 700, left), (25, 686, right)] for left, right in cases
+            )))
+            proc = public_cli(source, cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = proc.stdout.decode("utf-8")
+            self.assertIn("页数：3；明确修订：0；待复核：3。", report)
+            for left, right in cases:
+                self.assertIn(f"{left}\n{right}", report)
+            self.assertIn("含建议、讨论方案或传闻", report)
+            self.assertIn("含条件、比较、限定或不确定措辞", report)
+
+    @unittest.skipUnless(importlib.util.find_spec("pypdf"), "requires the PDF extra")
+    def test_pdf_does_not_join_across_pages_or_layout_boundaries(self):
+        left, right = "2027年营业收入预测从100亿元", "上调至120亿元。"
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "boundaries.pdf"
+            source.write_bytes(synthetic_pdf(
+                left, right,
+                [(25, 700, left), (25, 660, right)],
+                [(25, 700, left), (45, 686, right)],
+                [(25, 700, left), (300, 700, right)],
+                [(25, 700, left + "。"), (25, 686, right)],
+                [(25, 700, left), (25, 686, "（一）" + right)],
+                [(25, 700, left), (25, 686, right), (300, 686, "另一栏。")],
+            ))
+            proc = public_cli(source, cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("页数：8；明确修订：0；", proc.stdout.decode("utf-8"))
+
+    def test_text_inputs_keep_explicit_line_boundaries(self):
+        wrapped = "2027年营业收入预测从100亿元\n上调至120亿元。\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("wrapped.txt", "wrapped.md"):
+                with self.subTest(name=name):
+                    source = Path(tmp) / name
+                    source.write_text(wrapped, encoding="utf-8")
+                    proc = public_cli(source, cwd=tmp)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("页数：1；明确修订：0；", proc.stdout.decode("utf-8"))
 
     def test_invalid_inputs_return_failure_without_creating_an_output(self):
         with tempfile.TemporaryDirectory() as tmp:
