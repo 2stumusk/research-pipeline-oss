@@ -25,6 +25,7 @@ DOWN = "2027年毛利率预测由30%下调至28%。"
 WRONG_UNITS = "2027年营业收入预测从80亿元上调至90%。"
 WRONG_DIRECTION = "2027年毛利率预测由33%上调至32%。"
 MISSING_BASELINE = "2027年营业收入预测上调至141亿元。"
+MULTI_YEAR_UP = "我们上调2027/2028年归母净利润预测至10/13亿元（原为8/11亿元）。"
 
 
 def public_cli(*args, cwd):
@@ -139,6 +140,59 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual((revision.old, revision.new, revision.delta),
                                  (Decimal(old), Decimal(new), Decimal(delta)))
                 self.assertEqual((revision.unit, revision.delta_unit), (unit, delta_unit))
+
+    def test_multi_year_forecasts_pair_values_in_year_order(self):
+        cases = (
+            (MULTI_YEAR_UP, "归母净利润", "亿元", "亿元",
+             ((2027, "8", "10", "2"), (2028, "11", "13", "2"))),
+            ("2027–2029年归母净利润预测由8/11/14亿元上调至10/13/17亿元。", "归母净利润", "亿元", "亿元",
+             ((2027, "8", "10", "2"), (2028, "11", "13", "2"), (2029, "14", "17", "3"))),
+            ("我们下调2027年、2029年毛利率预测分别至28/29%（前值为30/32%）。", "毛利率", "%", "百分点",
+             ((2027, "30", "28", "-2"), (2029, "32", "29", "-3"))),
+            ("我们下调公司2027／2028年归母净利润预期至-2.4/15亿元（原为24/38亿元），"
+             "对应2027/2028年PE为21/14倍。",
+             "归母净利润", "亿元", "亿元", ((2027, "24", "-2.4", "-26.4"), (2028, "38", "15", "-23"))),
+        )
+        for quote, metric, unit, delta_unit, expected in cases:
+            with self.subTest(quote=quote):
+                report = analyze_pages(["虚构概览。", quote])
+                self.assertFalse(report.review)
+                self.assertEqual(
+                    [(r.period, r.old, r.new, r.delta) for r in report.revisions],
+                    [(f"{year}年", Decimal(old), Decimal(new), Decimal(delta))
+                     for year, old, new, delta in expected],
+                )
+                for revision in report.revisions:
+                    self.assertEqual(
+                        (revision.page, revision.quote, revision.metric, revision.unit, revision.delta_unit),
+                        (2, quote, metric, unit, delta_unit),
+                    )
+
+    def test_ambiguous_multi_year_forecasts_hold_the_whole_sentence(self):
+        cases = (
+            ("2027-2029年归母净利润预测从8/11亿元上调至10/13亿元。", "数量"),
+            ("我们上调2027/2028年归母净利润预测至10/13亿元（原为8亿元）。", "数量"),
+            ("我们上调2027/2028年归母净利润预测至10亿元（原为8/11亿元）。", "数量"),
+            ("2027/2027年归母净利润预测从8/11亿元上调至10/13亿元。", "年度"),
+            ("2028-2027年归母净利润预测从8/11亿元上调至10/13亿元。", "年度"),
+            ("26/2027/2028年归母净利润预测从8/11亿元上调至10/13亿元。", "可靠配对"),
+            ("2027/2028年归母净利润预测从8/11百万元上调至10/13亿元。", "单位"),
+            ("2027/2028年归母净利润预测从8/11亿元上调至10/9亿元。", "方向"),
+            ("2027/2028年归母净利润预测从8/11亿元上调至10/11亿元。", "相同"),
+            ("建议将2027/2028年归母净利润预测上调至10/13亿元（原为8/11亿元）。", "建议"),
+            ("如果需求回升，我们上调2027/2028年归母净利润预测至10/13亿元（原为8/11亿元）。", "条件"),
+            ("我们上调2027/2028年上半年归母净利润预测至10/13亿元（原为8/11亿元）。", "期间"),
+            ("我们上调2027/2028年归母净利润和营收预测至10/13亿元（原为8/11亿元）。", "指标"),
+            ("我们预计2027/2028年归母净利润为10/13亿元（原为8/11亿元）。", "修订动作"),
+            ("我们上调2027/2028年归母净利润预测至10/13亿元（原为8/11亿元），只调整2028年。", "比较口径"),
+        )
+        for quote, reason in cases:
+            with self.subTest(quote=quote):
+                report = analyze_pages(["虚构概览。", quote])
+                self.assertFalse(report.revisions)
+                (candidate,) = report.review
+                self.assertEqual((candidate.page, candidate.quote), (2, quote))
+                self.assertIn(reason, candidate.reason)
 
     def test_unreliable_parenthetical_baselines_stay_for_review(self):
         for quote in (
@@ -410,6 +464,59 @@ class BatchTests(unittest.TestCase):
                              (f"乙/{name}", "2", "", "建议将" + UP))
             self.assertIn("建议", review["复核原因"])
             self.assertEqual(next(row for row in rows if row["来源文件"] == "甲/概览.md")["状态"], "无命中")
+
+    def test_multi_year_forecasts_in_single_and_batch_output(self):
+        ambiguous = "2027/2028年毛利率预测由30/32%下调至28/33%。"
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder / "report.txt"
+            source.write_text(f"虚构概览。\f{MULTI_YEAR_UP}\n{ambiguous}", encoding="utf-8")
+            other = folder / "report-other.txt"
+            other.write_text(UP, encoding="utf-8")
+
+            single = public_cli(source, cwd=folder)
+            self.assertEqual(single.returncode, 0, single.stderr)
+            markdown = single.stdout.decode("utf-8")
+            self.assertIn("p. 2 · 2027年 · 归母净利润**：8亿元 → 10亿元（+2亿元）", markdown)
+            self.assertIn("p. 2 · 2028年 · 归母净利润**：11亿元 → 13亿元（+2亿元）", markdown)
+            self.assertIn("p. 2**：修订方向与原文数值矛盾。", markdown)
+            self.assertEqual(markdown.count(MULTI_YEAR_UP), 2)
+            self.assertEqual(markdown.count(ambiguous), 1)
+
+            output = folder / "summary.csv"
+            batch = public_cli("--csv", source, other, "-o", output, cwd=folder)
+            self.assertEqual(batch.returncode, 0, batch.stderr)
+            rows = [row for row in read_summary(output) if row["来源文件"] == source.name]
+            columns = ("状态", "页码", "预测期间", "旧值", "新值", "原句")
+            self.assertEqual([tuple(row[column] for column in columns) for row in rows], [
+                ("明确修订", "2", "2027年", "8", "10", MULTI_YEAR_UP),
+                ("明确修订", "2", "2028年", "11", "13", MULTI_YEAR_UP),
+                ("待复核", "2", "", "", "", ambiguous),
+            ])
+
+    @unittest.skipUnless(importlib.util.find_spec("pypdf"), "requires the PDF extra")
+    def test_multi_year_forecasts_reuse_pdf_wrapping_and_keep_original_evidence(self):
+        lines = ("我们上调2027/2028年归母净利润预测", "至10/13亿元（原为8/11亿元）。")
+        quote = "\n".join(lines)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder / "report.pdf"
+            source.write_bytes(synthetic_pdf("虚构概览。", [(25, 700, lines[0]), (25, 686, lines[1])]))
+
+            single = public_cli(source, cwd=folder)
+            self.assertEqual(single.returncode, 0, single.stderr)
+            markdown = single.stdout.decode("utf-8")
+            self.assertIn("p. 2 · 2027年 · 归母净利润", markdown)
+            self.assertIn("p. 2 · 2028年 · 归母净利润", markdown)
+            self.assertEqual(markdown.count(quote), 2)
+
+            output = folder / "summary.csv"
+            batch = public_cli("--csv", source, "-o", output, cwd=folder)
+            self.assertEqual(batch.returncode, 0, batch.stderr)
+            self.assertEqual(
+                [(row["预测期间"], row["页码"], row["原句"]) for row in read_summary(output)],
+                [("2027年", "2", quote), ("2028年", "2", quote)],
+            )
 
     def test_batch_keeps_successful_rows_when_a_file_cannot_be_read(self):
         with tempfile.TemporaryDirectory() as tmp:

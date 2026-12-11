@@ -77,8 +77,9 @@ CSV 使用带 BOM 的 UTF-8。每条修订或待复核记录都带来源文件�
 ## 抽取的边界
 
 1. 逐页、逐句查找中文修订表述。`.txt` 和 `.md` 保留换行边界。支持“从旧值上调至新值”“由旧值下调至新值”，也支持在新值后用括号注明旧值。例如“我们上调2027年归母净利润预测至10亿元（原为8亿元）。”会记录为从 8 亿元上调至 10 亿元，增加 2 亿元。比较的是同一份材料明确给出的旧预测和新预测，不会联网查前一份研报，也不会自行填旧值。
-2. 先核对预测期间、指标、单位和调整方向。能配对的数值才计算差额；缺旧值、单位不一致或文字方向和数字矛盾时，不当作已确认修订。识别出的建议、仅供讨论的方案和传闻归入待复核。
-3. 结果用于定位证据，不替代阅读。**没有抽到修订，不等于作者没有修订**：跨页表格、未覆盖的写法或缺失的文本都可能让规则漏掉线索。程序也不核验作者预测是否属实，不计算市场一致预期，不给出买卖建议。
+2. 同一指标的多个完整年度可按原文顺序拆分，支持“2027/2028年”“2027年、2028年”和“2027–2029年”。例如“我们上调2027/2028年归母净利润预测至10/13亿元（原为8/11亿元）。”会输出 2027 年从 8 调至 10 亿元、2028 年从 11 调至 13 亿元。每条记录都保留同一个页码和原句。新旧值各用一组数值和组末单位，两组单位须一致。
+3. 先核对预测期间、指标、单位和调整方向。年度重复、年度与数值数量不一致、单位冲突、某年新旧值相同或某年的调整方向矛盾时，整句归入待复核。建议、仅供讨论的方案和传闻也归入待复核。
+4. 结果用于定位证据，不替代阅读。**没有抽到修订，不等于作者没有修订**：跨页表格、未覆盖的写法或缺失的文本都可能让规则漏掉线索。程序也不核验作者预测是否属实，不计算市场一致预期，不给出买卖建议。
 
 ## 隐私、测试与许可
 
@@ -95,3 +96,5 @@ python3 -m unittest discover -s tests -v
 ### English overview
 
 An offline Python CLI for extracting explicitly stated forecast revisions from Chinese research text. It produces a Markdown report for one input or a combined CSV for a batch, with source sentences and page references for human review. Start with the [synthetic report](examples/fictional-report.txt) and compare the [expected output](examples/expected.md). Text mode has no third-party dependencies; PDF text extraction is optional. No OCR, market data, or investment recommendations.
+
+When a sentence explicitly pairs annual forecasts for one metric with equally sized lists of old and new values, both outputs include one record per year with the original sentence and page number.
