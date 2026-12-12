@@ -245,6 +245,30 @@ class EvidenceTests(unittest.TestCase):
                 (revision,) = analyze_pages([prefix + pair]).revisions
                 self.assertEqual((revision.quote, revision.delta), (prefix + pair, Decimal("2")))
 
+    def test_review_requires_revision_evidence_or_a_quantified_forecast(self):
+        boilerplate = (
+            "盈利预测与估值 2026A 2027E 2028E",
+            "资料来源：虚构研究院预测。",
+            "本报告中的预测仅代表发布时的判断。",
+            "公司原为一家服装厂。",
+            "减持：预期未来",
+            "买入：预计未来六个月相对行业指数上涨10%以上。",
+            "风险提示：需求低于预期。",
+            "目标价：",
+        )
+        clues = (
+            "我们调整盈利预测。",
+            "上调至120亿元。",
+            "我们预计产量为12万吨（此前预测值为9万吨）。",
+            "归母净利润为8亿元（原为7亿元）。",
+            "2027年营业收入预测为104亿元。",
+            "目标价预计为30元。",
+            "建议将" + UP,
+        )
+        result = analyze_pages(["\n".join(boilerplate), "\n".join((*clues, UP))])
+        self.assertEqual([(r.page, r.quote) for r in result.review], [(2, s) for s in clues])
+        self.assertEqual([(r.page, r.quote) for r in result.revisions], [(2, UP)])
+
     def test_blank_pages_preserve_original_citation_number(self):
         report = analyze_pages(["", "", UP, ""])
         self.assertEqual(report.pages_read, 4)

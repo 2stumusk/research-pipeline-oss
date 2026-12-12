@@ -72,7 +72,11 @@ _YEAR_RANGE_SEPARATOR = r"[-–—至]"
 _YEAR_RANGE = rf"{_YEAR}\s*{_YEAR_RANGE_SEPARATOR}\s*{_YEAR}\s*年"
 _MULTI_YEAR_PERIOD = re.compile(rf"(?<![0-9A-Za-z])(?:{_YEAR_LIST}|{_YEAR_RANGE})")
 _FORECAST = re.compile(r"预测|预计|预估|预期|指引|目标价")
-_REVISION = re.compile(r"上调|下调|上修|下修|调高|调低|调升|调降|提高至|降低至|调整[至为到]|修订[至为到]")
+_REVISION = re.compile(
+    r"上调|下调|上修|下修|调高|调低|调升|调降|提高至|降低至|(?:调整|修订)(?:[至为到]|(?:盈利)?预测)"
+)
+_BASELINE_HINT = re.compile(r"原为|原值|原预测|原预计|前值|此前(?:为|预测|预计)|调整前|修订前|上次预测")
+_QUANTITY = re.compile(rf"[0-9]\s*(?:{_UNIT})")
 _UNCONFIRMED_REVISION = re.compile(
     r"建议|供\s*讨论|传闻|网传|传言|提议|否决|不赞成|(?:正在|仍在)考虑|考虑(?:将|上调|下调)"
 )
@@ -127,13 +131,17 @@ def _check(page: int, quote: str) -> tuple[Revision, ...] | ReviewItem | None:
     # inside a word, but a wrap between digits must not create a new number.
     s = _CJK_WRAP.sub("", s).replace("\n", " ")
     s = re.sub(r"^[•●▪■◆◼➢=]\s*", "", s)
-    if not (_FORECAST.search(s) or _REVISION.search(s)):
+    forecast = _FORECAST.search(s)
+    # A forecast word alone is common in rating definitions, table headings
+    # and disclaimers. Preserve even incomplete actions for manual review.
+    if not (_REVISION.search(s) or (_BASELINE_HINT.search(s) and (forecast or _METRIC.search(s)))
+            or (forecast and _METRIC.search(s) and _QUANTITY.search(s))):
         return None
 
     def hold(reason: str) -> ReviewItem:
         return ReviewItem(page, quote, reason)
 
-    if not _FORECAST.search(s):
+    if not forecast:
         return hold("未明确说明是预测或指引，不能当作预测修订。")
     if len(s) > 1200:
         return hold("语句过长，建议按原版版面核对。")
