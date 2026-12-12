@@ -38,7 +38,7 @@ PYTHONPATH=src python3 -m research_pipeline examples/revision-context.txt
 | 仅供讨论的方案是将 | 待复核 |
 | 市场传闻称 | 待复核 |
 
-待复核条目保留页码、原句和原因，方便回看原文，确认作者是否已调整预测。
+待复核条目保留页码、原句和原因。正在考虑的方案、被否决的调整和网传消息也需要回看原文。
 
 ## 用自己的材料
 
@@ -56,7 +56,9 @@ research-pipeline inputs/report.pdf -o outputs/report.md
 
 本工具不做 OCR，不支持加密 PDF；遇到扫描页、复杂表格或栏位难以辨认的页面，请回看原页。页码从文件的第一页数起，不一定等于印刷页码。
 
-带文字层的 PDF 中，同一页左缘对齐的相邻正文行可恢复为一句。例如上一行以“从100亿元”结束、下一行以“上调至120亿元。”开头，引文会保留原来的分行和页码。双栏页面的相邻行若都能清楚分出两栏，且右栏起点对齐，则每栏单独恢复断行。单侧有文字、栏位不齐或多于两栏的行按各段分别筛查。换页、空行、缩进变化、列表项和句末标点保留为边界。
+带文字层的 PDF 中，同一页左缘对齐的相邻正文行可恢复为一句。例如上一行以“从100亿元”结束、下一行以“上调至120亿元。”开头，引文会保留原来的分行和页码。双栏页面的相邻行若都能清楚分出两栏，且右栏起点对齐，则每栏单独恢复断行。
+
+有些研报的侧栏会打乱正文顺序。多栏版面和原文顺序无法对应，或版面提取失败时，工具会尝试按文字坐标恢复相邻正文行，核对左缘、字号和行距。换页、空行、明显缩进变化、列表项和句末标点仍会隔开句子。匹配时允许中文词内的单个空格，保留引文中的原始空格，不拼接隔开的数字。
 
 ### 批量汇总成 CSV
 
@@ -78,8 +80,9 @@ CSV 使用带 BOM 的 UTF-8。每条修订或待复核记录都带来源文件�
 
 1. 逐页、逐句查找中文修订表述。`.txt` 和 `.md` 保留换行边界。支持“从旧值上调至新值”“由旧值下调至新值”，也支持在新值后用括号注明旧值。例如“我们上调2027年归母净利润预测至10亿元（原为8亿元）。”会记录为从 8 亿元上调至 10 亿元，增加 2 亿元。比较的是同一份材料明确给出的旧预测和新预测，不会联网查前一份研报，也不会自行填旧值。
 2. 同一指标的多个完整年度可按原文顺序拆分，支持“2027/2028年”“2027年、2028年”和“2027–2029年”。例如“我们上调2027/2028年归母净利润预测至10/13亿元（原为8/11亿元）。”会输出 2027 年从 8 调至 10 亿元、2028 年从 11 调至 13 亿元。每条记录都保留同一个页码和原句。新旧值各用一组数值和组末单位，两组单位须一致。
-3. 先核对预测期间、指标、单位和调整方向。年度重复、年度与数值数量不一致、单位冲突、某年新旧值相同或某年的调整方向矛盾时，整句归入待复核。建议、仅供讨论的方案和传闻也归入待复核。
-4. 结果用于定位证据，不替代阅读。**没有抽到修订，不等于作者没有修订**：跨页表格、未覆盖的写法或缺失的文本都可能让规则漏掉线索。程序也不核验作者预测是否属实，不计算市场一致预期，不给出买卖建议。
+3. 核对完整语境、预测期间、指标、单位和调整方向。支持“由于订单增长，我们上调……”这类带原因说明的明确动作，引文保留原因。建议、讨论方案、传闻、年度残缺或重复、年度与数值数量不一致、单位冲突、某年新旧值相同或调整方向矛盾时，整句归入待复核。
+4. 单份报告和批量汇总都在每份材料内优先列出含调整动作的待复核项，以及带旧值线索的预测或指标。其后列出带已支持指标、数值和单位的其他预测。仅在标题、评级说明或免责声明中出现“预测”“预期”等字样不会单独触发复核。
+5. 结果用于定位证据，不替代阅读。**没有抽到修订，不等于作者没有修订**。跨页表格、未覆盖的写法或缺失的文本都可能让规则漏掉线索。程序也不核验作者预测是否属实，不计算市场一致预期，不给出买卖建议。
 
 ## 隐私、测试与许可
 
@@ -97,4 +100,4 @@ python3 -m unittest discover -s tests -v
 
 An offline Python CLI for extracting explicitly stated forecast revisions from Chinese research text. It produces a Markdown report for one input or a combined CSV for a batch, with source sentences and page references for human review. Start with the [synthetic report](examples/fictional-report.txt) and compare the [expected output](examples/expected.md). Text mode has no third-party dependencies; PDF text extraction is optional. No OCR, market data, or investment recommendations.
 
-When a sentence explicitly pairs annual forecasts for one metric with equally sized lists of old and new values, both outputs include one record per year with the original sentence and page number.
+When a sentence explicitly pairs annual forecasts for one metric with equally sized lists of old and new values, both outputs include one record per year with the original sentence and page number. Within each report, review items mentioning a revision or an earlier value appear before other quantified forecasts.
