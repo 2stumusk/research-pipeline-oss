@@ -122,14 +122,28 @@ _PE_NOTE = re.compile(
 # Final punctuation is part of the quote. Each block is bounded by its input layout.
 _SENTENCE = re.compile(r"[^。！？!?；;]+[。！？!?；;]?")
 _CJK = r"[\u3400-\u9fff]"
-_CJK_WRAP = re.compile(rf"(?<={_CJK})\n|\n(?={_CJK})")
+_CJK_GAP = re.compile(rf"(?<={_CJK})\n|\n(?={_CJK})|(?<={_CJK}) (?={_CJK})")
+_LEADING_REASON = re.compile(
+    rf"^(?:盈利预测(?:与投资评级)?\s*:\s*)?(?:由于|鉴于|考虑到)"
+    rf"(?P<reason>[\u3400-\u9fff、, ]+?),\s*(?=我们(?:已)?(?:{_VERB}))"
+)
+
+
+def _revision_clause(text: str) -> str:
+    """Isolate an explicit first-person action only after a factual reason."""
+    intro = _LEADING_REASON.match(text)
+    if intro:
+        reason = re.sub(r"业绩[高低]于(?:我们)?预期", "", intro["reason"])
+        guards = (_QUALIFIER, _UNCONFIRMED_REVISION, _REVISION, _BASELINE_HINT, _METRIC, _FORECAST)
+        if not any(pattern.search(reason) for pattern in guards):
+            return text[intro.end():]
+    return text
 
 
 def _check(page: int, quote: str) -> tuple[Revision, ...] | ReviewItem | None:
     s = unicodedata.normalize("NFKC", quote)
-    # Keep the evidence as extracted. A soft wrap next to Chinese text can fall
-    # inside a word, but a wrap between digits must not create a new number.
-    s = _CJK_WRAP.sub("", s).replace("\n", " ")
+    # Normalize only the matching copy. Never turn separated digits into a number.
+    s = _CJK_GAP.sub("", s).replace("\n", " ")
     s = re.sub(r"^[•●▪■◆◼➢=]\s*", "", s)
     forecast = _FORECAST.search(s)
     # A forecast word alone is common in rating definitions, table headings
@@ -145,6 +159,7 @@ def _check(page: int, quote: str) -> tuple[Revision, ...] | ReviewItem | None:
         return hold("未明确说明是预测或指引，不能当作预测修订。")
     if len(s) > 1200:
         return hold("语句过长，建议按原版版面核对。")
+    s = _revision_clause(s)
     note = _PE_NOTE.search(s)
     statement = s[:note.start()] if note else s
     multi_periods = list(_MULTI_YEAR_PERIOD.finditer(statement))

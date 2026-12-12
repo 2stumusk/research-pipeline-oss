@@ -168,6 +168,23 @@ class EvidenceTests(unittest.TestCase):
                         (2, quote, metric, unit, delta_unit),
                     )
 
+    def test_reason_and_cjk_spacing_preserve_evidence_and_signed_values(self):
+        clause = "我们下调公司2027/2028年归母 净利润预期至-2/6亿元（原 为5/9亿元）。"
+        quote = "◼ 盈利预测与投资评级：由于业绩低于我们预期，同时考虑项目延期，" + clause
+        report = analyze_pages([quote])
+        self.assertEqual([(r.period, r.delta, r.quote) for r in report.revisions], [
+            ("2027年", Decimal("-7"), quote), ("2028年", Decimal("-3"), quote),
+        ])
+        for reason in ("假设订单下降", "订单可能减少", "网 传订单下降", "此前曾下调指引",
+                       "2026年交付延迟", "毛利率承压", "市场建议缩减开支"):
+            with self.subTest(reason=reason):
+                text = "由于" + reason + "，" + clause
+                result = analyze_pages([text])
+                self.assertFalse(result.revisions)
+                self.assertEqual([r.quote for r in result.review], [text])
+        self.assertFalse(analyze_pages([quote.replace("-2", "-2 0")]).revisions)
+        self.assertFalse(analyze_pages([quote.replace("净利润预期", "净利润")]).revisions)
+
     def test_ambiguous_multi_year_forecasts_hold_the_whole_sentence(self):
         cases = (
             ("2027-2029年归母净利润预测从8/11亿元上调至10/13亿元。", "数量"),
