@@ -230,6 +230,21 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual((candidate.page, candidate.quote), (2, quote))
                 self.assertIn("需核实是否已作出修订", candidate.reason)
 
+    def test_direct_pair_requires_a_confirmed_action_and_the_complete_period(self):
+        pair = "2027年归母净利润预测从8亿元上调至10亿元。"
+        for prefix in ("我们正在考虑将", "公司曾否决将", "网传我们将", "有分析师提议将",
+                       "我们不赞成将", "我们将26/", "我们将26至", "我们将26、"):
+            with self.subTest(prefix=prefix):
+                quote = prefix + pair
+                report = analyze_pages(["虚构概览。", quote])
+                self.assertFalse(report.revisions)
+                (item,) = report.review
+                self.assertEqual((item.page, item.quote), (2, quote))
+        for prefix in ("我们将", "公司已将", "◼ 我们将", ""):
+            with self.subTest(prefix=prefix):
+                (revision,) = analyze_pages([prefix + pair]).revisions
+                self.assertEqual((revision.quote, revision.delta), (prefix + pair, Decimal("2")))
+
     def test_blank_pages_preserve_original_citation_number(self):
         report = analyze_pages(["", "", UP, ""])
         self.assertEqual(report.pages_read, 4)

@@ -73,7 +73,9 @@ _YEAR_RANGE = rf"{_YEAR}\s*{_YEAR_RANGE_SEPARATOR}\s*{_YEAR}\s*年"
 _MULTI_YEAR_PERIOD = re.compile(rf"(?<![0-9A-Za-z])(?:{_YEAR_LIST}|{_YEAR_RANGE})")
 _FORECAST = re.compile(r"预测|预计|预估|预期|指引|目标价")
 _REVISION = re.compile(r"上调|下调|上修|下修|调高|调低|调升|调降|提高至|降低至|调整[至为到]|修订[至为到]")
-_UNCONFIRMED_REVISION = re.compile(r"建议|供\s*讨论|传闻")
+_UNCONFIRMED_REVISION = re.compile(
+    r"建议|供\s*讨论|传闻|网传|传言|提议|否决|不赞成|(?:正在|仍在)考虑|考虑(?:将|上调|下调)"
+)
 _QUALIFIER = re.compile(
     r"假设|假如|如果|倘若|若|情景|情形|可能|或将|计划|拟将|拟从|拟由|拟上|拟下|"
     r"尚未|未(?!来)|并非|并不|不要|不应|不再|不会|不打算|不准备|不予|不得|并无|无意|没有|维持|否认|谣传|不排除|是否|请勿|有望|区间|上下限|"
@@ -124,6 +126,7 @@ def _check(page: int, quote: str) -> tuple[Revision, ...] | ReviewItem | None:
     # Keep the evidence as extracted. A soft wrap next to Chinese text can fall
     # inside a word, but a wrap between digits must not create a new number.
     s = _CJK_WRAP.sub("", s).replace("\n", " ")
+    s = re.sub(r"^[•●▪■◆◼➢=]\s*", "", s)
     if not (_FORECAST.search(s) or _REVISION.search(s)):
         return None
 
@@ -140,7 +143,7 @@ def _check(page: int, quote: str) -> tuple[Revision, ...] | ReviewItem | None:
     if _QUALIFIER.search(s) or s.endswith(("?", "？")) or (not multi_periods and "分别" in s):
         return hold("含条件、比较、限定或不确定措辞。")
     if _UNCONFIRMED_REVISION.search(s):
-        return hold("含建议、讨论方案或传闻，需核实是否已作出修订。")
+        return hold("含建议、讨论方案或传闻等未确认信息，需核实是否已作出修订。")
     if multi_periods:
         s = statement
         periods = multi_periods
@@ -181,14 +184,14 @@ def _check(page: int, quote: str) -> tuple[Revision, ...] | ReviewItem | None:
         verb = action.group()
     else:
         verb = m["verb"]
-    # Check the whole prefix for an extra baseline or a partially matched year list.
-    bridge_start = 0 if parenthetical_pairs or multi_periods else min(a.start() for a in anchors)
+    # Even a single year can be the tail of a broken list. Never discard the
+    # text before the first anchor: it may also qualify or deny the action.
     if any(a.end() > m.start() for a in anchors) or re.search(r"[,，:：]", prefix):
         return hold("指标、期间与数值分属不同分句，不能可靠配对。")
     residual = list(prefix)
     for a in anchors:
         residual[a.start():a.end()] = " " * (a.end() - a.start())
-    bridge = "".join(residual[bridge_start:])
+    bridge = "".join(residual)
     if not re.fullmatch(r"(?:\s|的|将|已|我们|本公司|公司|对|分别)*", bridge):
         return hold("指标与数值之间含其他内容，不能可靠配对。")
     context = prefix[:period.start()] + prefix[period.end():]
