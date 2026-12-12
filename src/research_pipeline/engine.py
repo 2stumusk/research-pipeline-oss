@@ -140,22 +140,18 @@ def _revision_clause(text: str) -> str:
     return text
 
 
-def _check(page: int, quote: str) -> tuple[Revision, ...] | ReviewItem | None:
+def _matching_text(quote: str) -> str:
     s = unicodedata.normalize("NFKC", quote)
     # Normalize only the matching copy. Never turn separated digits into a number.
     s = _CJK_GAP.sub("", s).replace("\n", " ")
-    s = re.sub(r"^[•●▪■◆◼➢=]\s*", "", s)
-    forecast = _FORECAST.search(s)
-    # A forecast word alone is common in rating definitions, table headings
-    # and disclaimers. Preserve even incomplete actions for manual review.
-    if not (_REVISION.search(s) or (_BASELINE_HINT.search(s) and (forecast or _METRIC.search(s)))
-            or (forecast and _METRIC.search(s) and _QUANTITY.search(s))):
-        return None
+    return re.sub(r"^[•●▪■◆◼➢=]\s*", "", s)
 
+
+def _check(page: int, quote: str, s: str) -> tuple[Revision, ...] | ReviewItem:
     def hold(reason: str) -> ReviewItem:
         return ReviewItem(page, quote, reason)
 
-    if not forecast:
+    if not _FORECAST.search(s):
         return hold("未明确说明是预测或指引，不能当作预测修订。")
     if len(s) > 1200:
         return hold("语句过长，建议按原版版面核对。")
@@ -275,6 +271,7 @@ def analyze_pages(pages: Iterable[str]) -> Analysis:
 def _analyze_blocks(pages: Iterable[list[str]]) -> Analysis:
     revisions: list[Revision] = []
     review: list[ReviewItem] = []
+    forecasts: list[ReviewItem] = []
     count = 0
     for count, blocks in enumerate(pages, start=1):
         if not any(block.strip() for block in blocks):
@@ -283,11 +280,22 @@ def _analyze_blocks(pages: Iterable[list[str]]) -> Analysis:
         for block in blocks:
             for match in _SENTENCE.finditer(block):
                 quote = match.group().strip()
-                result = _check(count, quote)
+                s = _matching_text(quote)
+                # Preserve incomplete actions and old values first. A forecast
+                # word alone is common in headings, ratings and disclaimers.
+                forecast = _FORECAST.search(s)
+                if _REVISION.search(s) or (_BASELINE_HINT.search(s) and (forecast or _METRIC.search(s))):
+                    pending = review
+                elif forecast and _METRIC.search(s) and _QUANTITY.search(s):
+                    pending = forecasts
+                else:
+                    continue
+                result = _check(count, quote, s)
                 if isinstance(result, ReviewItem):
-                    review.append(result)
-                elif result is not None:
+                    pending.append(result)
+                else:
                     revisions.extend(result)
+    review.extend(forecasts)
     return Analysis(count, tuple(revisions), tuple(review))
 
 

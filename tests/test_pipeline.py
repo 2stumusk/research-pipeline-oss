@@ -273,17 +273,20 @@ class EvidenceTests(unittest.TestCase):
             "风险提示：需求低于预期。",
             "目标价：",
         )
-        clues = (
+        changes = (
             "我们调整盈利预测。",
             "上调至120亿元。",
             "我们预计产量为12万吨（此前预测值为9万吨）。",
             "归母净利润为8亿元（原为7亿元）。",
-            "2027年营业收入预测为104亿元。",
-            "目标价预计为30元。",
             "建议将" + UP,
         )
-        result = analyze_pages(["\n".join(boilerplate), "\n".join((*clues, UP))])
-        self.assertEqual([(r.page, r.quote) for r in result.review], [(2, s) for s in clues])
+        forecasts = (
+            "2027年营业收入预测为104亿元。",
+            "目标价预计为30元。",
+        )
+        result = analyze_pages(["\n".join((*boilerplate, *forecasts)), "\n".join((*changes, UP))])
+        self.assertEqual([(r.page, r.quote) for r in result.review],
+                         [(2, s) for s in changes] + [(1, s) for s in forecasts])
         self.assertEqual([(r.page, r.quote) for r in result.revisions], [(2, UP)])
 
     def test_blank_pages_preserve_original_citation_number(self):
