@@ -17,7 +17,7 @@ EXAMPLE = ROOT / "examples" / "fictional-report.txt"
 SNAPSHOT = ROOT / "examples" / "expected.md"
 sys.path.insert(0, str(SRC))
 from research_pipeline import analyze_pages, render_markdown
-from research_pipeline.cli import _write_batch
+from research_pipeline.cli import _pdf_blocks, _write_batch
 
 
 UP = "2027年营业收入预测从100亿元上调至120亿元。"
@@ -420,6 +420,76 @@ class CommandLineTests(unittest.TestCase):
             self.assertIn(start, report)
             self.assertIn(end, report)
             self.assertNotIn(f"{start}\n{end}", report)
+
+    def test_missing_layout_and_reset_matrix_do_not_hide_the_gutter(self):
+        # Reproduce pypdf 4/5 callbacks even when the test runner has a newer parser.
+        start, end = "2027年营业收入预测从100亿元", "上调至120亿元。"
+        runs = [(35, 720, start), (390, 720, " " + end), (20, 680, "\n◼"),
+                (35, 680, " " + start), (35, 666, "\n" + end)]
+
+        class Page:
+            def extract_text(self, *, extraction_mode="plain", visitor_text=None, visitor_operand_before=None):
+                if extraction_mode == "layout":
+                    raise ValueError("unsupported layout")
+                identity = (1, 0, 0, 1, 0, 0)
+                for x, y, text in runs:
+                    position = (1, 0, 0, 1, x, y)
+                    visitor_operand_before(b"Tj", [], identity, position)
+                    visitor_text(text, identity, identity if text.startswith(" ") else position, None, 10)
+                return "".join(text for _, _, text in runs)
+
+        self.assertEqual(_pdf_blocks(Page()), [start, end, "◼ " + start + "\n" + end])
+
+    @unittest.skipUnless(importlib.util.find_spec("pypdf"), "requires the PDF extra")
+    def test_sidebar_out_of_reading_order_preserves_body_and_source(self):
+        # The sidebar is stored first and its baselines do not follow the body.
+        side = [(414, 705, "虚构侧栏。"), (414, 678, "2029年。")]
+        up = ["我们上调公司2027/2028年归母净利润预期", "至8/10亿元（原为5/9亿元）。"]
+        down = ["◼ 盈利预测与投资评级：由于业绩低", "于我们预期，我们下调公司2027/2028",
+                "年归母 净利润预期至-2/6亿元（原 为5/9亿元），", "对应PE为12/8倍。"]
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "sidebar.pdf"
+            output = Path(tmp) / "summary.csv"
+            source.write_bytes(synthetic_pdf(*(
+                side + [(35, 700 - i * 14, line) for i, line in enumerate(lines)]
+                for lines in (up, down)
+            )))
+            batch = public_cli("--csv", source, "-o", output, cwd=tmp)
+            self.assertEqual(batch.returncode, 0, batch.stderr)
+            keys = ("页码", "预测期间", "差额", "原句")
+            self.assertEqual([tuple(r[k] for k in keys) for r in read_summary(output)], [
+                ("1", "2027年", "3", "\n".join(up)), ("1", "2028年", "1", "\n".join(up)),
+                ("2", "2027年", "-7", "\n".join(down)), ("2", "2028年", "-3", "\n".join(down)),
+            ])
+            single = public_cli(source, cwd=tmp)
+            self.assertEqual(single.returncode, 0, single.stderr)
+            markdown = single.stdout.decode("utf-8")
+            self.assertIn("明确修订：4；待复核：0", markdown)
+            self.assertEqual(markdown.count("\n".join(down)), 2)
+            self.assertNotIn("虚构侧栏", markdown)
+
+    @unittest.skipUnless(importlib.util.find_spec("pypdf"), "requires the PDF extra")
+    def test_sidebar_does_not_hide_context_or_create_pairs_across_boundaries(self):
+        side = [(414, 705, "虚构侧栏。"), (414, 678, "其他资料。")]
+        start, end = "2027年营业收入预测从100亿元", "上调至120亿元。"
+        cases = (
+            [(35, 700, "建"), (35, 686, "议将" + UP)],
+            [(35, 700, "2027年营业收入预测从100亿元上调至1"), (35, 686, "20亿元。")],
+            [(35, 700, start), (414, 700, end)],
+            [(35, 700, start), (414, 686, end)],
+            [(35, 700, start), (35, 660, end)],
+            [(35, 700, start), (55, 686, end)],
+            [(35, 700, start), (35, 686, "◼ " + end)],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "boundaries.pdf"
+            source.write_bytes(synthetic_pdf(*(side + rows for rows in cases)))
+            proc = public_cli(source, cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = proc.stdout.decode("utf-8")
+            self.assertIn("明确修订：0", report)
+            self.assertIn("建\n议将" + UP, report)
+            self.assertNotIn(start + "\n" + end, report)
 
     @unittest.skipUnless(importlib.util.find_spec("pypdf"), "requires the PDF extra")
     def test_pdf_wrapped_quotes_keep_uncertain_context_and_do_not_merge_digits(self):

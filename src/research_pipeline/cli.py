@@ -11,7 +11,7 @@ from shutil import copyfileobj
 import sys
 from tempfile import TemporaryFile
 from collections.abc import Callable, Iterator, Sequence
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, NamedTuple, TypeVar
 
 from .csv_output import write_csv
 from .engine import Analysis, _analyze_blocks, analyze_pages, render_markdown
@@ -26,7 +26,7 @@ _INPUT_SUFFIXES = _TEXT_SUFFIXES | {".pdf"}
 # Layout mode uses spaces to represent the horizontal gutter between text runs.
 _COLUMN_GAP = re.compile(r" {3,}")
 _LIST_START = re.compile(
-    r"(?:[•●▪■◆]|[-*]\s|[（(][0-9一二三四五六七八九十]+[）)]|[0-9一二三四五六七八九十]+、|[0-9]+\.\s)"
+    r"(?:[•●▪■◆◼➢]|[-*]\s|[（(][0-9一二三四五六七八九十]+[）)]|[0-9一二三四五六七八九十]+、|[0-9]+\.\s)"
 )
 _LINE_END = tuple("。！？!?；;.:：")
 
@@ -64,8 +64,52 @@ def _pdf_pages(path: Path, extract: Callable[[PageObject], _PageContent]) -> lis
             raise InputError("PDF 结构损坏或不受支持，无法可靠读取。") from exc
 
 
+class _Run(NamedTuple):
+    text: str
+    x: float
+    y: float
+    size: float
+
+
+def _plain_with_positions(page: PageObject) -> tuple[str, list[list[_Run]]]:
+    # Capture geometry on the existing plain-text pass for pages on which
+    # layout extraction cannot reproduce the reading order.
+    lines: list[list[_Run]] = [[]]
+    shown_at = None
+
+    def remember_position(op, _args, cm, tm):
+        nonlocal shown_at
+        if op in (b"Tj", b"TJ"):
+            # pypdf 4 and 5 sometimes reset the text matrix before delivering
+            # a word with a leading space. Save its position at the draw step.
+            shown_at = (tuple(cm), tuple(tm))
+
+    def collect(text, cm, tm, _font, size):
+        nonlocal shown_at
+        if not text:
+            return
+        if text.strip():
+            if tm[4] == tm[5] == 0 and shown_at is not None:
+                cm, tm = shown_at
+            shown_at = None
+        x = tm[4] * cm[0] + tm[5] * cm[2] + cm[4]
+        y = tm[4] * cm[1] + tm[5] * cm[3] + cm[5]
+        # A rotated run or a single callback spanning several baselines cannot
+        # establish the left edge and spacing of a horizontal body line.
+        if cm[1] or cm[2] or tm[1] or tm[2] or "\n" in text.strip():
+            size = 0
+        for i, part in enumerate(text.split("\n")):
+            if i:
+                lines.append([])
+            if part:
+                lines[-1].append(_Run(part, x, y, size * tm[3] * cm[3]))
+
+    plain = page.extract_text(visitor_text=collect, visitor_operand_before=remember_position) or ""
+    return plain, lines
+
+
 def _pdf_blocks(page: PageObject) -> list[str]:
-    plain = page.extract_text() or ""
+    plain, lines = _plain_with_positions(page)
     plain_lines = plain.splitlines()
     if not plain.strip():
         return plain_lines
@@ -73,7 +117,7 @@ def _pdf_blocks(page: PageObject) -> list[str]:
         layout = page.extract_text(extraction_mode="layout")
     except Exception:
         # A page readable in plain mode may have unsupported layout operations.
-        return plain_lines
+        return _positioned_blocks(plain, lines)
     rows = [_pdf_row(line) for line in layout.splitlines()]
     has_columns = any(len(row) > 1 for row in rows)
     layout_words, plain_words = layout.split(), plain.split()
@@ -85,8 +129,54 @@ def _pdf_blocks(page: PageObject) -> list[str]:
         # before trusting the layout's positions.
         plain_text = "".join(plain_words)
         if plain_text != "".join(layout_words) and plain_text != _pdf_column_text(rows):
-            return plain_lines
+            return _positioned_blocks(plain, lines)
     return _join_pdf_rows(rows, has_columns=has_columns)
+
+
+def _split_distant_runs(line: list[_Run]) -> Iterator[list[_Run]]:
+    """Plain extraction can collapse a gutter or omit an upward line break."""
+    start = width = 0
+    last = None
+    for i, run in enumerate(line):
+        # Some PDF readers report no position for individual words. Keep the
+        # text and count it towards the maximum width between known positions.
+        if run.text.strip() and (run.x or run.y):
+            if last and last.size > 0:
+                dx = run.x - last.x
+                if (dx < -last.size or dx > (width + 2) * last.size
+                        or abs(run.y - last.y) > 0.8 * last.size):
+                    yield line[start:i]
+                    start = i
+            last = run
+            width = 0
+        width += len(run.text)
+    yield line[start:]
+
+
+def _positioned_blocks(plain: str, lines: list[list[_Run]]) -> list[str]:
+    """Keep PDF order and original text. Never jump over an intervening line."""
+    if "\n".join("".join(r.text for r in line) for line in lines) != plain:
+        return plain.splitlines()
+    rows: list[list[tuple[int, str]]] = []
+    previous = None
+    cells = (cell for row in lines for cell in _split_distant_runs(row))
+    for line in cells:
+        visible = [r for r in line if r.text.strip()]
+        if not visible:
+            previous = None
+            rows.append([])
+            continue
+        first = visible[0]
+        if len(visible) > 1 and _LIST_START.fullmatch(first.text.strip()):
+            first = visible[1]  # hanging bullet, followed by the body margin
+        # A blank row breaks a run. Allow normal leading, but not a paragraph
+        # gap, an upward jump, a change of type size or an uncertain baseline.
+        if (previous is None or first.size <= 0 or abs(first.size - previous.size) > 0.5
+                or not 0.8 * first.size <= previous.y - first.y <= 1.6 * first.size):
+            rows.append([])
+        rows.append([(round(first.x), "".join(r.text for r in line).strip())])
+        previous = first
+    return _join_pdf_rows(rows, has_columns=False)
 
 
 def _pdf_row(line: str) -> list[tuple[int, str]]:
