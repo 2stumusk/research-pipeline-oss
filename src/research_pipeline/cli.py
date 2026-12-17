@@ -26,7 +26,7 @@ _INPUT_SUFFIXES = _TEXT_SUFFIXES | {".pdf"}
 # Layout mode uses spaces to represent the horizontal gutter between text runs.
 _COLUMN_GAP = re.compile(r" {3,}")
 _LIST_START = re.compile(
-    r"(?:[•●▪■◆]|[-*]\s|[（(][0-9一二三四五六七八九十]+[）)]|[0-9一二三四五六七八九十]+、|[0-9]+\.\s)"
+    r"(?:[•●▪■◆◼]|[-*]\s|[（(][0-9一二三四五六七八九十]+[）)]|[0-9一二三四五六七八九十]+、|[0-9]+\.\s)"
 )
 _LINE_END = tuple("。！？!?；;.:：")
 
@@ -65,7 +65,13 @@ def _pdf_pages(path: Path, extract: Callable[[PageObject], _PageContent]) -> lis
 
 
 def _pdf_blocks(page: PageObject) -> list[str]:
-    plain = page.extract_text() or ""
+    runs = []
+
+    def collect(text, cm, tm, font, size):
+        if text:
+            runs.append((text, cm, tm, size))
+
+    plain = page.extract_text(visitor_text=collect) or ""
     plain_lines = plain.splitlines()
     if not plain.strip():
         return plain_lines
@@ -85,8 +91,54 @@ def _pdf_blocks(page: PageObject) -> list[str]:
         # before trusting the layout's positions.
         plain_text = "".join(plain_words)
         if plain_text != "".join(layout_words) and plain_text != _pdf_column_text(rows):
+            if "".join(run[0] for run in runs) == plain:
+                return _positioned_blocks(runs)
             return plain_lines
     return _join_pdf_rows(rows, has_columns=has_columns)
+
+
+def _positioned_blocks(runs: list[tuple[str, list[float], list[float], float]]) -> list[str]:
+    """Follow PDF stream order when a staggered sidebar disrupts layout rows."""
+    rows = []
+    previous = None
+    for text, cm, tm, size in runs:
+        # Only horizontal, unscaled text has directly comparable coordinates.
+        if text.strip() and (cm[:4] != [1, 0, 0, 1] or tm[:4] != [1, 0, 0, 1] or size <= 0):
+            rows.append([])
+            for line in text.splitlines():
+                rows.extend([[(0, line)], []])
+            previous = None
+            continue
+        x, y = tm[4] + cm[4], tm[5] + cm[5]
+        for part in text.splitlines(keepends=True):
+            value = part.rstrip("\r\n")
+            if value.strip() and not _LIST_START.fullmatch(value.strip()):
+                if previous:
+                    left, baseline, last_size, last_x, last_end = previous
+                    if (not rows[-1] and abs(left - x) < 0.5 and size == last_size
+                            and 0.8 * size <= baseline - y <= 1.6 * size):
+                        rows[-1] = [(left, value)]
+                    elif (rows[-1] and abs(y - baseline) < 0.5
+                          and last_x <= x <= last_end + size):
+                        rows[-1] = [(left, rows[-1][0][1] + value)]
+                    else:
+                        rows.extend([[], [(x, value)]])
+                else:
+                    rows.append([(x, value)])
+                # Counting narrow digits as full-width can bridge a column gap.
+                width = sum(0.55 if c.isascii() else 1 for c in value) * size
+                previous = (rows[-1][0][0], y, size, x, x + width)
+            elif value.strip():
+                rows.extend([[], [(x, value)], []])
+                previous = None
+            elif value and previous and rows[-1]:
+                left, content = rows[-1][0]
+                rows[-1] = [(left, content + value)]
+            if part.endswith(("\n", "\r")):
+                if rows and not rows[-1]:
+                    previous = None
+                rows.append([])
+    return _join_pdf_rows(rows, has_columns=False)
 
 
 def _pdf_row(line: str) -> list[tuple[int, str]]:
@@ -159,7 +211,7 @@ def read_pages(path: Path) -> list[str]:
 
 def _analyze_input(path: Path) -> Analysis:
     if path.suffix.casefold() == ".pdf":
-        return _analyze_blocks(_pdf_pages(path, _pdf_blocks))
+        return _analyze_blocks(_pdf_pages(path, _pdf_blocks), pdf=True)
     return analyze_pages(read_pages(path))
 
 

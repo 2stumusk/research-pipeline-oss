@@ -117,13 +117,19 @@ _PE_NOTE = re.compile(
 _SENTENCE = re.compile(r"[^。！？!?；;]+[。！？!?；;]?")
 _CJK = r"[\u3400-\u9fff]"
 _CJK_WRAP = re.compile(rf"(?<={_CJK})\n|\n(?={_CJK})")
+_PDF_WORD_GAP = re.compile(rf"(?<={_CJK}) (?={_CJK})")
+_REASON = re.compile(
+    r"^(?:盈利预测与投资评级:\s*)?由于[^:;!?]+?,\s*(?=我们(?:上调|下调))"
+)
 
 
-def _check(page: int, quote: str) -> tuple[Revision, ...] | ReviewItem | None:
+def _check(page: int, quote: str, *, pdf: bool) -> tuple[Revision, ...] | ReviewItem | None:
     s = unicodedata.normalize("NFKC", quote)
     # Keep the evidence as extracted. A soft wrap next to Chinese text can fall
     # inside a word, but a wrap between digits must not create a new number.
     s = _CJK_WRAP.sub("", s).replace("\n", " ")
+    if pdf:
+        s = _PDF_WORD_GAP.sub("", s)
     if not (_FORECAST.search(s) or _REVISION.search(s)):
         return None
 
@@ -136,6 +142,15 @@ def _check(page: int, quote: str) -> tuple[Revision, ...] | ReviewItem | None:
         return hold("语句过长，建议按原版版面核对。")
     note = _PE_NOTE.search(s)
     statement = s[:note.start()] if note else s
+    # A comparison with earlier expectations can explain a revision. Keep the
+    # full evidence, and only parse the explicit action after a causal clause.
+    reason = _REASON.match(statement) if pdf else None
+    if reason and _MULTI_YEAR_PERIOD.search(statement, reason.end()):
+        context = reason.group().replace("低于我们预期", "")
+        if not (_QUALIFIER.search(context) or _REVISION.search(context)
+                or _UNCONFIRMED_REVISION.search(context) or re.search(r"\d", context)):
+            s = s[reason.end():]
+            statement = statement[reason.end():]
     multi_periods = list(_MULTI_YEAR_PERIOD.finditer(statement))
     if _QUALIFIER.search(s) or s.endswith(("?", "？")) or (not multi_periods and "分别" in s):
         return hold("含条件、比较、限定或不确定措辞。")
@@ -246,7 +261,7 @@ def analyze_pages(pages: Iterable[str]) -> Analysis:
     return _analyze_blocks(text_blocks())
 
 
-def _analyze_blocks(pages: Iterable[list[str]]) -> Analysis:
+def _analyze_blocks(pages: Iterable[list[str]], *, pdf: bool = False) -> Analysis:
     revisions: list[Revision] = []
     review: list[ReviewItem] = []
     count = 0
@@ -257,7 +272,7 @@ def _analyze_blocks(pages: Iterable[list[str]]) -> Analysis:
         for block in blocks:
             for match in _SENTENCE.finditer(block):
                 quote = match.group().strip()
-                result = _check(count, quote)
+                result = _check(count, quote, pdf=pdf)
                 if isinstance(result, ReviewItem):
                     review.append(result)
                 elif result is not None:

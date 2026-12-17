@@ -404,6 +404,47 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("页数：8；明确修订：0；", proc.stdout.decode("utf-8"))
 
+    @unittest.skipUnless(importlib.util.find_spec("pypdf"), "requires the PDF extra")
+    def test_staggered_sidebar_keeps_body_lines_and_review_context(self):
+        sidebar = [(370, 705, "相关资料。"), (370, 689, "独立侧栏。"), (370, 673, "资料结束。")]
+        lines = ("盈利预测与投资评级：由于需求低于我们预期，我们下调公司2027/2028",
+                 "年归母 净利润预期至-2/6亿元（原 为3/8亿元），对应",
+                 "2027/2028年PE为12/10倍。")
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "sidebar.pdf"
+            output = Path(tmp) / "summary.csv"
+            source.write_bytes(synthetic_pdf(
+                "虚构封面。",
+                sidebar + [(12, 700, "◼")] + [(25, 700 - 13 * i, line) for i, line in enumerate(lines)],
+                sidebar + [(25, 700, "建议将2027/2028年归母净利润预测"),
+                           (25, 687, "从3/8亿元上调至5/10亿元。")],
+                sidebar + [(25, 700, "由于需求可能变化，我们下调公司2027/2028"),
+                           (25, 687, "年归母净利润预期至2/6亿元（原为3/8亿元）。")],
+            ))
+            proc = public_cli("--csv", source, "-o", output, cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rows = read_summary(output)
+            self.assertEqual([(r["页码"], r["状态"], r["预测期间"]) for r in rows],
+                             [("2", "明确修订", "2027年"), ("2", "明确修订", "2028年"),
+                              ("3", "待复核", ""), ("4", "待复核", "")])
+            self.assertEqual([r["原句"] for r in rows[:2]], ["\n".join(lines)] * 2)
+            self.assertIn("建议", rows[2]["原句"])
+
+    @unittest.skipUnless(importlib.util.find_spec("pypdf"), "requires the PDF extra")
+    def test_staggered_sidebar_cannot_supply_missing_values(self):
+        start = "我们上调2027/2028年归母净利润预测"
+        end = "至10/13亿元（原为8/11亿元）。"
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "unrelated.pdf"
+            source.write_bytes(synthetic_pdf(*(
+                [(370, 715, "侧栏。"), (370, 701, "注释。"), (25, 700, start), (x, y, end)]
+                for x, y in [(370, 700), (370, 687), (25, 660), (45, 687),
+                             (25 + 10 * len(start) + 10, 700)]
+            )))
+            proc = public_cli(source, cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("页数：5；明确修订：0；", proc.stdout.decode("utf-8"))
+
     def test_text_inputs_keep_explicit_line_boundaries(self):
         wrapped = "2027年营业收入预测从100亿元\n上调至120亿元。\n"
         with tempfile.TemporaryDirectory() as tmp:
