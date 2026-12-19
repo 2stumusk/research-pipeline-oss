@@ -72,6 +72,11 @@ _YEAR_RANGE_SEPARATOR = r"[-–—至]"
 _YEAR_RANGE = rf"{_YEAR}\s*{_YEAR_RANGE_SEPARATOR}\s*{_YEAR}\s*年"
 _MULTI_YEAR_PERIOD = re.compile(rf"(?<![0-9A-Za-z])(?:{_YEAR_LIST}|{_YEAR_RANGE})")
 _FORECAST = re.compile(r"预测|预计|预估|预期|指引|目标价")
+_BASELINE_HINT = re.compile(
+    r"原为|原值|旧值|原预测|原预计|原预期|前值|此前(?:为|预测|预计)|调整前|修订前|上次预测|上期预测"
+)
+_COMPARISON = re.compile(r"(?:[高低]于|符合|不及|超出?)(?:此前|市场|我们)?预期")
+_QUANTITY = re.compile(rf"[0-9]\s*(?:{_UNIT})")
 _REVISION = re.compile(r"上调|下调|上修|下修|调高|调低|调升|调降|提高至|降低至|调整[至为到]|修订[至为到]")
 _UNCONFIRMED_REVISION = re.compile(r"建议|供\s*讨论|传闻")
 _QUALIFIER = re.compile(
@@ -123,16 +128,15 @@ _REASON = re.compile(
 )
 
 
-def _check(page: int, quote: str, *, pdf: bool) -> tuple[Revision, ...] | ReviewItem | None:
+def _matching_text(quote: str, *, pdf: bool) -> str:
     s = unicodedata.normalize("NFKC", quote)
     # Keep the evidence as extracted. A soft wrap next to Chinese text can fall
     # inside a word, but a wrap between digits must not create a new number.
     s = _CJK_WRAP.sub("", s).replace("\n", " ")
-    if pdf:
-        s = _PDF_WORD_GAP.sub("", s)
-    if not (_FORECAST.search(s) or _REVISION.search(s)):
-        return None
+    return _PDF_WORD_GAP.sub("", s) if pdf else s
 
+
+def _check(page: int, quote: str, s: str, *, pdf: bool) -> tuple[Revision, ...] | ReviewItem:
     def hold(reason: str) -> ReviewItem:
         return ReviewItem(page, quote, reason)
 
@@ -264,6 +268,7 @@ def analyze_pages(pages: Iterable[str]) -> Analysis:
 def _analyze_blocks(pages: Iterable[list[str]], *, pdf: bool = False) -> Analysis:
     revisions: list[Revision] = []
     review: list[ReviewItem] = []
+    forecasts: list[ReviewItem] = []
     count = 0
     for count, blocks in enumerate(pages, start=1):
         if not any(block.strip() for block in blocks):
@@ -272,11 +277,26 @@ def _analyze_blocks(pages: Iterable[list[str]], *, pdf: bool = False) -> Analysi
         for block in blocks:
             for match in _SENTENCE.finditer(block):
                 quote = match.group().strip()
-                result = _check(count, quote, pdf=pdf)
+                s = _matching_text(quote, pdf=pdf)
+                forecast = _FORECAST.search(s)
+                metric = _METRIC.search(s)
+                # Keep incomplete actions and baselines ahead of standalone
+                # forecasts. Never join fragments or infer missing values.
+                action = re.search(r"调整|修订|(?:提高|降低)[到为]", s)
+                if (_REVISION.search(s) or (action and (forecast or metric))
+                        or (_BASELINE_HINT.search(s) and (forecast or metric or _QUANTITY.search(s)))):
+                    pending = review
+                elif (forecast and metric and _QUANTITY.search(s)
+                      and _FORECAST.search(_COMPARISON.sub("", s))):
+                    pending = forecasts
+                else:
+                    continue
+                result = _check(count, quote, s, pdf=pdf)
                 if isinstance(result, ReviewItem):
-                    review.append(result)
-                elif result is not None:
+                    pending.append(result)
+                else:
                     revisions.extend(result)
+    review.extend(forecasts)
     return Analysis(count, tuple(revisions), tuple(review))
 
 

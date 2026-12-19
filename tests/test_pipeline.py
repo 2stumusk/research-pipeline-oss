@@ -78,6 +78,28 @@ def synthetic_pdf(*pages):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_headings_and_comparisons_do_not_hide_other_forecasts(self):
+        noise = "盈利预测与估值。业绩符合预期。买入：预期未来六个月涨幅超过15%。净利润8亿元，略高于此前预期7亿元。"
+        forecast = "业绩低于预期，我们预计2028年营收为20亿元。"
+        report = analyze_pages([noise, forecast])
+        self.assertFalse(report.revisions)
+        self.assertEqual([(r.page, r.quote) for r in report.review], [(2, forecast)])
+
+    def test_incomplete_actions_and_old_values_survive_without_promotion(self):
+        lines = ["我们下调。", "调整盈利预测。", "归母净利润前值为8亿元。", "10/13亿元（前值：",
+                 "预计27-28年归母净利为7/9亿元（此前预测为8/10亿元）。",
+                 "营收低于预期，下调至9亿元。"]
+        report = analyze_pages(["\n".join(lines)])
+        self.assertFalse(report.revisions)
+        self.assertEqual([r.quote for r in report.review], lines)
+        self.assertTrue(all(r.reason for r in report.review))
+
+    def test_review_order_keeps_blank_pages_and_is_stable_within_groups(self):
+        report = analyze_pages(["预计营收10亿元。", "", "预计净利润2亿元。下调。前值为3亿元。"])
+        self.assertEqual([(r.page, r.quote) for r in report.review],
+                         [(2, ""), (3, "下调。"), (3, "前值为3亿元。"),
+                          (1, "预计营收10亿元。"), (3, "预计净利润2亿元。")])
+
     def test_invented_example_has_two_comparable_revisions_on_original_pages(self):
         pages = EXAMPLE.read_text(encoding="utf-8").split("\f")
         self.assertEqual(len(pages), 3)
@@ -471,6 +493,22 @@ class CommandLineTests(unittest.TestCase):
 
 
 class BatchTests(unittest.TestCase):
+    def test_review_priority_is_per_file_in_markdown_and_csv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, out = (Path(tmp) / name for name in ("a.txt", "b.md", "out.csv"))
+            a.write_text("预计营收10亿元。盈利预测与估值。\f调整盈利预测。", encoding="utf-8")
+            b.write_text("下调。", encoding="utf-8")
+            single = public_cli(a, cwd=tmp)
+            self.assertEqual(single.returncode, 0, single.stderr)
+            md = single.stdout.decode("utf-8")
+            self.assertLess(md.index("调整盈利预测。"), md.index("预计营收10亿元。"))
+            self.assertNotIn("盈利预测与估值", md)
+            batch = public_cli("--csv", a, b, "-o", out, cwd=tmp)
+            self.assertEqual(batch.returncode, 0, batch.stderr)
+            self.assertEqual([(r["来源文件"], r["页码"], r["原句"]) for r in read_summary(out)],
+                             [("a.txt", "2", "调整盈利预测。"), ("a.txt", "1", "预计营收10亿元。"),
+                              ("b.md", "1", "下调。")])
+
     def test_batch_accepts_files_and_directories_and_keeps_source_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
