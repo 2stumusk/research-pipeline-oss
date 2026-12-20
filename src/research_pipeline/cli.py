@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
+from functools import partial
 from itertools import groupby
 from os.path import commonpath
 from pathlib import Path
@@ -15,6 +17,7 @@ from typing import TYPE_CHECKING, TypeVar
 
 from .csv_output import write_csv
 from .engine import Analysis, _analyze_blocks, analyze_pages, render_markdown
+from .market import MarketError, performance, read_market
 
 if TYPE_CHECKING:
     from pypdf import PageObject
@@ -64,7 +67,7 @@ def _pdf_pages(path: Path, extract: Callable[[PageObject], _PageContent]) -> lis
             raise InputError("PDF 结构损坏或不受支持，无法可靠读取。") from exc
 
 
-def _pdf_blocks(page: PageObject) -> list[str]:
+def _pdf_blocks(page: PageObject, header: list[str] | None = None) -> list[str]:
     runs = []
 
     def collect(text, cm, tm, font, size):
@@ -72,6 +75,8 @@ def _pdf_blocks(page: PageObject) -> list[str]:
             runs.append((text, cm, tm, size))
 
     plain = page.extract_text(visitor_text=collect) or ""
+    if header is not None and not header:
+        header.append(plain[:300])
     plain_lines = plain.splitlines()
     if not plain.strip():
         return plain_lines
@@ -209,13 +214,21 @@ def read_pages(path: Path) -> list[str]:
     raise InputError("不支持此文件类型；请提供 UTF-8 .txt/.md 或带文字层的 .pdf。")
 
 
-def _analyze_input(path: Path) -> Analysis:
+def _analyze_input(path: Path, prices=None) -> Analysis:
+    header = []
     if path.suffix.casefold() == ".pdf":
-        return _analyze_blocks(_pdf_pages(path, _pdf_blocks), pdf=True)
-    return analyze_pages(read_pages(path))
+        pages = _pdf_pages(path, lambda page: _pdf_blocks(page, header))
+        report = _analyze_blocks(pages, pdf=True)
+    else:
+        pages = read_pages(path)
+        header.append(pages[0])
+        report = analyze_pages(pages)
+    if prices is None:
+        return report
+    return replace(report, market=tuple(prices(header[0])))
 
 
-def _batch_reports(inputs: Sequence[Path]) -> Iterator[tuple[str, Analysis | str]]:
+def _batch_reports(inputs: Sequence[Path], prices=None) -> Iterator[tuple[str, Analysis | str]]:
     sources: dict[Path, Path] = {}
     for requested in inputs:
         if requested.is_dir():
@@ -242,7 +255,7 @@ def _batch_reports(inputs: Sequence[Path]) -> Iterator[tuple[str, Analysis | str
         source = (path.relative_to(root) if root is not None else path).as_posix()
         outcome: Analysis | str
         try:
-            outcome = _analyze_input(path)
+            outcome = _analyze_input(path, prices)
         except (InputError, UnicodeError) as exc:
             outcome = str(exc)
         except OSError as exc:
@@ -250,12 +263,12 @@ def _batch_reports(inputs: Sequence[Path]) -> Iterator[tuple[str, Analysis | str
         yield source, outcome
 
 
-def _write_batch(inputs: Sequence[Path], destination: Path) -> int:
+def _write_batch(inputs: Sequence[Path], destination: Path, prices=None) -> int:
     if destination.exists() or destination.is_symlink():
         raise FileExistsError
     # Stage the complete CSV before creating the user-selected output file.
     with TemporaryFile(mode="w+", encoding="utf-8-sig", newline="") as staged:
-        failures = write_csv(staged, _batch_reports(inputs))
+        failures = write_csv(staged, _batch_reports(inputs, prices), market=prices is not None)
         staged.seek(0)
         output = destination.open("x", encoding="utf-8-sig", newline="")
         try:
@@ -268,26 +281,37 @@ def _write_batch(inputs: Sequence[Path], destination: Path) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="离线筛查研报预测修订，生成单份 Markdown 或批量 CSV。")
+    parser = argparse.ArgumentParser(description="筛查研报预测修订，可选关联历史行情。默认离线。")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--industry", help="联网获取个股前复权日线，全批使用指定的六位中证行业指数代码")
+    group.add_argument("--market", type=Path, help="离线读取含个股前复权收盘价和行业指数的 CSV")
     parser.add_argument("inputs", metavar="INPUT", type=Path, nargs="+",
                         help=".txt、.md 或 .pdf 文件；批量模式也接受目录")
     parser.add_argument("--csv", action="store_true", help="批量处理文件，使用 -o 指定新的 CSV 文件")
     parser.add_argument("-o", "--output", metavar="OUTPUT", type=Path,
                         help="创建新的 Markdown 或 CSV 文件，不覆盖已有路径")
     args = parser.parse_intermixed_args(argv)
+    if args.industry is not None and not re.fullmatch(r"[0-9]{6}", args.industry):
+        parser.error("--industry 需要六位中证行业指数代码。")
     if args.csv:
         if args.output is None or str(args.output) == "-":
             parser.error("批量 CSV 需要使用 -o 指定新的输出文件。")
     elif len(args.inputs) != 1:
         parser.error("处理多个输入请使用 --csv，并用 -o 指定输出文件。")
     try:
+        prices = None
+        if args.industry:
+            prices = partial(performance, industry=args.industry)
+        elif args.market:
+            market = read_market(args.market)
+            prices = partial(performance, market=market)
         if args.csv:
-            failures = _write_batch(args.inputs, args.output)
+            failures = _write_batch(args.inputs, args.output, prices)
             if failures:
                 print(f"CSV 已生成，其中 {failures} 份文件读取失败，原因见表内。", file=sys.stderr)
                 return 2
             return 0
-        report = render_markdown(_analyze_input(args.inputs[0]))
+        report = render_markdown(_analyze_input(args.inputs[0], prices))
         if args.output is None or str(args.output) == "-":
             sys.stdout.write(report)
         else:
@@ -300,7 +324,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except FileExistsError:
         print("错误：输出路径已存在；为保护原件，本工具不会覆盖文件。", file=sys.stderr)
         return 2
-    except (InputError, OSError, UnicodeError) as exc:
+    except (InputError, MarketError, OSError, UnicodeError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
     return 0

@@ -34,6 +34,7 @@ class Analysis:
     pages_read: int
     revisions: tuple[Revision, ...]
     review: tuple[ReviewItem, ...]
+    market: tuple[dict[str, str], ...] = ()
 
 
 # Match only a small vocabulary; aliases map to a label and a unit family.
@@ -331,6 +332,23 @@ def render_markdown(report: Analysis) -> str:
         if item.quote:
             out.extend(["", _quote_block(item.quote)])
         out.append("")
+    if report.market:
+        first = report.market[0]
+        out.extend(["", "## 署期前后行情", "",
+                    f"第 1 页 · 股票代码 {first.get('股票代码', '未确定')} · 报告日期 {first.get('报告日期', '未确定')} · "
+                    f"行业指数 {first.get('行业指数', '未确定')} · {first['行情来源']}", "",
+                    "以署期前最后一个行业交易日收盘为基准。署期当天开市则计入后 1 日，未区分盘前盘后。"
+                    "超额为个股收益减行业收益。", "",
+                    "| 窗口（交易日） | 起日 → 止日 | 个股收盘 | 指数收盘 | 个股收益 | 行业收益 | 超额（百分点） |",
+                    "|---|---|---|---|---:|---:|---:|"])
+        for row in report.market:
+            span = f"{row['起日']} → {row['止日']}" if "起日" in row else "—"
+            if "复核原因" in row:
+                out.append(f"| {row.get('窗口', '—')} | {span} | 待复核：{row['复核原因']} | — | — | — | — |")
+            else:
+                out.append(f"| {row['窗口']} | {span} | {row['个股起价']} → {row['个股止价']} | "
+                           f"{row['指数起点']} → {row['指数止点']} | {row['个股收益%']}% | "
+                           f"{row['行业收益%']}% | {row['超额百分点']} |")
     out.extend(["", "## 读取范围与口径", "",
                 f"- 页数：{report.pages_read}；明确修订：{len(report.revisions)}；待复核：{len(report.review)}。",
                 "- 仅按单页单句筛查支持的中文预测表达，不换算币种或规模，不跨页补全基准。",

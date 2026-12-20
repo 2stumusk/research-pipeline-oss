@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from typing import TextIO
 
 from .engine import Analysis, _display_number
+from .market import COLUMNS
 
 
 _COLUMNS = (
@@ -24,9 +25,9 @@ def _spreadsheet_text(value: str) -> str:
     return value
 
 
-def write_csv(output: TextIO, reports: Iterable[tuple[str, Analysis | str]]) -> int:
+def write_csv(output: TextIO, reports: Iterable[tuple[str, Analysis | str]], *, market=False) -> int:
     """A string outcome is a read failure. Return the number of failed files."""
-    writer = csv.DictWriter(output, _COLUMNS)
+    writer = csv.DictWriter(output, _COLUMNS + COLUMNS if market else _COLUMNS)
     writer.writeheader()
     failures = 0
     for source, report in reports:
@@ -50,4 +51,7 @@ def write_csv(output: TextIO, reports: Iterable[tuple[str, Analysis | str]]) -> 
                 "来源文件": source, "页码": item.page, "状态": "待复核",
                 "原句": _spreadsheet_text(item.quote), "复核原因": item.reason,
             })
+        for row in report.market:
+            status = "行情待复核" if "复核原因" in row else "行情"
+            writer.writerow({"来源文件": source, "页码": 1, "状态": status, **row})
     return failures
