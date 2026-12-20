@@ -63,6 +63,24 @@ def _get(url):
 
 
 @lru_cache(maxsize=64)
+def _benchmark(index, start, end):
+    bench = _get("https://www.csindex.com.cn/csindex-home/perf/index-perf"
+                 f"?indexCode={index}&startDate={start:%Y%m%d}&endDate={end:%Y%m%d}")
+    if str(bench["code"]) != "200":
+        raise MarketError("行情源未成功返回。")
+    levels = {}
+    for row in bench["data"]:
+        raw = row["tradeDate"]
+        day = date.fromisoformat(f"{raw[:4]}-{raw[4:6]}-{raw[6:]}")
+        if row["indexCode"] != index or day in levels or not start <= day <= end:
+            raise MarketError("指数代码不符或日期重复、越界。")
+        # CSI can echo a weekend query boundary with the next session's level.
+        if day.weekday() < 5:
+            levels[day] = _close(row["close"])
+    return levels
+
+
+@lru_cache(maxsize=64)
 def _online(code, index, published):
     today = datetime.now(timezone(timedelta(hours=8))).date()
     start = published - timedelta(days=50)
@@ -73,24 +91,16 @@ def _online(code, index, published):
     try:
         stock = _get("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
                      f"?param={ticker},day,{start},{end},120,qfq")
-        bench = _get("https://www.csindex.com.cn/csindex-home/perf/index-perf"
-                     f"?indexCode={index}&startDate={start:%Y%m%d}&endDate={end:%Y%m%d}")
-        if stock["code"] != 0 or str(bench["code"]) != "200":
+        if stock["code"] != 0:
             raise MarketError("行情源未成功返回。")
-        prices, levels = {}, {}
+        prices = {}
         for row in stock["data"][ticker]["qfqday"]:
             day = date.fromisoformat(row[0])
             if day in prices or not start <= day <= end:
                 raise MarketError("个股行情日期重复或越界。")
             # Zero volume is not a traded close.
             prices[day] = _close(row[2]) if Decimal(str(row[5])) > 0 else None
-        for row in bench["data"]:
-            raw = row["tradeDate"]
-            day = date.fromisoformat(f"{raw[:4]}-{raw[4:6]}-{raw[6:]}")
-            if (row["indexCode"] != index or day in levels or day.weekday() >= 5
-                    or not start <= day <= end):
-                raise MarketError("指数代码不符或日期重复、越界。")
-            levels[day] = _close(row["close"])
+        levels = _benchmark(index, start, end)
         if not prices or not levels or prices.keys() - levels.keys():
             raise MarketError("缺少前复权行情或行业指数交易日。")
         return index, prices, levels

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from research_pipeline.market import MarketError, identity, performance, read_market, _online
+from research_pipeline.market import MarketError, identity, performance, read_market, _online, _benchmark
 
 HEADER = "虚构股份（000001.SZ）\n报告日期：2025 年 08 月 31 日"
 FIELDS = "股票代码,日期,前复权收盘,行业指数,指数收盘\n"
@@ -103,14 +103,20 @@ class MarketTests(unittest.TestCase):
     @patch("research_pipeline.market._get")
     def test_online_only_accepts_adjusted_matching_data(self, get):
         self.addCleanup(_online.cache_clear)
+        self.addCleanup(_benchmark.cache_clear)
         stock = {"code": 0, "data": {"sz000001": {"qfqday": [
             ["2025-08-29", "1", "20", "2", "3", "1"],
             ["2025-09-01", "1", "21", "2", "3", "1"]]}}}
         bench = {"code": "200", "data": [
+            {"tradeDate": "20250712", "indexCode": "931008", "close": 95},
             {"tradeDate": "20250829", "indexCode": "931008", "close": 100},
+            {"tradeDate": "20250831", "indexCode": "931008", "close": 101},
             {"tradeDate": "20250901", "indexCode": "931008", "close": 101}]}
         get.side_effect = [stock, bench]
-        self.assertEqual(performance(HEADER, industry="931008")[3]["超额百分点"], "4.00")
+        rows = performance(HEADER, industry="931008")
+        self.assertEqual(rows[3]["超额百分点"], "4.00")
+        self.assertEqual(rows[3]["止日"], "2025-09-01")
+        self.assertIn("复核原因", rows[0])
         self.assertIn("sz000001,day,", get.call_args_list[0].args[0])
         self.assertIn("qfq", get.call_args_list[0].args[0])
         self.assertIn("indexCode=931008", get.call_args_list[1].args[0])
